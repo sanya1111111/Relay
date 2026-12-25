@@ -30,6 +30,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedOutputStream
@@ -56,6 +58,8 @@ class RelayRepository(
     val profileFlow: Flow<LocalProfile> = profileStore.profileFlow
     val chatsFlow: Flow<List<ChatThreadEntity>> = dao.observeAllChats()
     val peersFlow: Flow<List<PeerEntity>> = dao.observePeers()
+    private val metaStore = RelayEngineHolder.getMessageMetaStore(context)
+    private val mediaSendMutex = Mutex()
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private class IncomingFileTransfer(
@@ -316,32 +320,52 @@ class RelayRepository(
         text: String,
         senderId: String,
         senderName: String,
+        replyToMessageId: String = "",
+        replyToSenderName: String = "",
+        replyToPreview: String = "",
+        existingMessageId: String? = null,
     ): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return false
         val chat = dao.getChatById(chatId) ?: return false
         val analysis = EmojiUtils.analyze(trimmed)
         val now = System.currentTimeMillis()
-        val msgId = UUID.randomUUID().toString()
+        val msgId = existingMessageId ?: UUID.randomUUID().toString()
         val envelope = crypto.encryptForPeer(trimmed, chat.peerPublicKeyBase64)
 
-        dao.upsertMessage(
-            MessageEntity(
+        if (existingMessageId == null) {
+            dao.upsertMessage(
+                MessageEntity(
+                    messageId = msgId,
+                    chatId = chatId,
+                    senderId = senderId,
+                    isOutgoing = true,
+                    type = MessageType.TEXT,
+                    textContent = trimmed,
+                    isJumboEmoji = analysis.isJumbo,
+                    hopCount = 1,
+                    relayPath = "direct P2P",
+                    encryptedPreview = envelope.previewTag,
+                    deliveryState = DeliveryState.QUEUED,
+                    timestampMillis = now,
+                ),
+            )
+            metaStore.setReplyAndAlbum(
                 messageId = msgId,
-                chatId = chatId,
-                senderId = senderId,
-                isOutgoing = true,
-                type = MessageType.TEXT,
-                textContent = trimmed,
-                isJumboEmoji = analysis.isJumbo,
-                hopCount = 1,
-                relayPath = "direct P2P",
-                encryptedPreview = envelope.previewTag,
-                deliveryState = DeliveryState.SENDING,
-                timestampMillis = now,
-            ),
-        )
-        dao.updateChatPreview(chatId, trimmed, now, 0)
+                replyToMessageId = replyToMessageId,
+                replyToSenderName = replyToSenderName,
+                replyToPreview = replyToPreview,
+            )
+            dao.updateChatPreview(chatId, trimmed, now, 0)
+        } else {
+            dao.updateMessageState(msgId, DeliveryState.SENDING)
+        }
+
+        if (!p2pEngine.isSessionLive()) {
+            // Stay QUEUED (spinning!) until we reconnect with this peer
+            dao.updateMessageState(msgId, DeliveryState.QUEUED)
+            return true
+        }
 
         // Use DIRECT fallback if peer hasn't completed node-ID handshake yet
         val recipientId = if (chat.peerId.startsWith("node-")) chat.peerId else "DIRECT"
@@ -355,6 +379,9 @@ class RelayRepository(
             messageType = MessageType.TEXT,
             ciphertextBase64 = envelope.ciphertextBase64,
             ivBase64 = envelope.ivBase64,
+            replyToMessageId = replyToMessageId,
+            replyToSenderName = replyToSenderName,
+            replyToPreview = replyToPreview,
             hopCount = 1,
             ttl = 1,
             visitedNodes = listOf(senderId),
@@ -363,7 +390,7 @@ class RelayRepository(
         val sent = p2pEngine.transmitPacket(packet)
         dao.updateMessageState(
             msgId,
-            if (sent) DeliveryState.SENT else DeliveryState.FAILED,
+            if (sent) DeliveryState.SENT else DeliveryState.QUEUED,
         )
         return sent
     }
@@ -378,6 +405,13 @@ class RelayRepository(
         displayName: String,
         sizeBytes: Long,
         audioDurationSec: Int = 0,
+        replyToMessageId: String = "",
+        replyToSenderName: String = "",
+        replyToPreview: String = "",
+        albumId: String = "",
+        albumIndex: Int = 0,
+        albumTotal: Int = 0,
+        existingMessageId: String? = null,
     ): Boolean = withContext(Dispatchers.IO) {
         val chat = dao.getChatById(chatId) ?: return@withContext false
         val path = Uri.parse(uri).path ?: return@withContext false
@@ -386,197 +420,327 @@ class RelayRepository(
 
         val totalBytes = file.length()
         val now = System.currentTimeMillis()
-        val msgId = UUID.randomUUID().toString()
+        val msgId = existingMessageId ?: UUID.randomUUID().toString()
         val envelope = crypto.encryptForPeer("$type:$displayName:$totalBytes", chat.peerPublicKeyBase64)
 
-        dao.upsertMessage(
-            MessageEntity(
-                messageId = msgId,
-                chatId = chatId,
-                senderId = senderId,
-                isOutgoing = true,
-                type = type,
-                textContent = label,
-                mediaUri = uri,
-                mediaName = displayName,
-                mediaSizeBytes = totalBytes,
-                audioDurationSec = audioDurationSec,
-                hopCount = 1,
-                relayPath = "direct P2P transfer",
-                encryptedPreview = envelope.previewTag,
-                deliveryState = DeliveryState.SENDING,
-                timestampMillis = now,
-            ),
-        )
-        val preview = when (type) {
-            MessageType.IMAGE -> "Photo • $displayName"
-            MessageType.VOICE -> "Voice note (${audioDurationSec}s)"
-            MessageType.FILE -> "File • $displayName"
-            else -> label
-        }
-        dao.updateChatPreview(chatId, preview, now, 0)
-
-        val recipientId = if (chat.peerId.startsWith("node-")) chat.peerId else "DIRECT"
-        val totalChunks = ((totalBytes + FILE_CHUNK_SIZE - 1) / FILE_CHUNK_SIZE).toInt().coerceAtLeast(1)
-
-        RelayEngineHolder.updateTransferProgress(
-            TransferProgress(
-                messageId = msgId,
-                bytesTransferred = 0L,
-                totalBytes = totalBytes,
-                percent = 0,
-                isOutgoing = true,
-            ),
-        )
-
-        // Start listening for receiver's final ACK BEFORE sending FILE_COMPLETE so we never miss it
-        val ackWaiter = async(Dispatchers.IO) {
-            withTimeoutOrNull(25_000L) {
-                p2pEngine.deliveredAcks.first { it == msgId }
-            }
-        }
-
-        try {
-            val startPacket = RelayPacket(
-                packetId = "fst_${msgId.take(8)}",
-                kind = PacketKind.FILE_START,
-                senderId = senderId,
-                senderName = senderName,
-                senderPublicKeyBase64 = crypto.getLocalPublicKeyBase64(),
-                recipientId = recipientId,
-                messageType = type,
-                ciphertextBase64 = envelope.ciphertextBase64,
-                ivBase64 = envelope.ivBase64,
-                mediaName = displayName,
-                mediaSizeBytes = totalBytes,
-                audioDurationSec = audioDurationSec,
-                transferId = msgId,
-                chunkIndex = 0,
-                totalChunks = totalChunks,
-                hopCount = 1,
-                ttl = 1,
-                timestampMillis = now,
+        if (existingMessageId == null) {
+            dao.upsertMessage(
+                MessageEntity(
+                    messageId = msgId,
+                    chatId = chatId,
+                    senderId = senderId,
+                    isOutgoing = true,
+                    type = type,
+                    textContent = label,
+                    mediaUri = uri,
+                    mediaName = displayName,
+                    mediaSizeBytes = totalBytes,
+                    audioDurationSec = audioDurationSec,
+                    hopCount = 1,
+                    relayPath = "direct P2P transfer",
+                    encryptedPreview = envelope.previewTag,
+                    deliveryState = DeliveryState.QUEUED,
+                    timestampMillis = now,
+                ),
             )
-            if (!p2pEngine.transmitPacket(startPacket)) {
-                ackWaiter.cancel()
-                RelayEngineHolder.clearTransferProgress(msgId)
-                dao.updateMessageState(msgId, DeliveryState.FAILED)
-                return@withContext false
+            metaStore.setReplyAndAlbum(
+                messageId = msgId,
+                replyToMessageId = replyToMessageId,
+                replyToSenderName = replyToSenderName,
+                replyToPreview = replyToPreview,
+                albumId = albumId,
+                albumIndex = albumIndex,
+                albumTotal = albumTotal,
+            )
+            val preview = when (type) {
+                MessageType.IMAGE -> if (albumTotal >= 2) "$albumTotal photos" else "Photo • $displayName"
+                MessageType.VIDEO -> "Video • $displayName"
+                MessageType.VOICE -> "Voice note (${audioDurationSec}s)"
+                MessageType.FILE -> "File • $displayName"
+                else -> label
             }
+            dao.updateChatPreview(chatId, preview, now, 0)
+        }
 
-            val buffer = ByteArray(FILE_CHUNK_SIZE)
-            var bytesSent = 0L
-            var chunkIndex = 0
-            var lastPublishedPercent = 0
+        if (!p2pEngine.isSessionLive()) {
+            // Keep QUEUED (spinning!) until connected to this peer — auto-sends on reconnect
+            dao.updateMessageState(msgId, DeliveryState.QUEUED)
+            return@withContext true
+        }
 
-            FileInputStream(file).use { input ->
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read <= 0) break
-                    val chunkBytes = if (read == buffer.size) buffer else buffer.copyOf(read)
-                    val encoded = Base64.encodeToString(chunkBytes, Base64.NO_WRAP)
+        val savedMeta = metaStore.getMeta(msgId)
+        val effReplyId = replyToMessageId.ifBlank { savedMeta?.replyToMessageId.orEmpty() }
+        val effReplyName = replyToSenderName.ifBlank { savedMeta?.replyToSenderName.orEmpty() }
+        val effReplyPrev = replyToPreview.ifBlank { savedMeta?.replyToPreview.orEmpty() }
+        val effAlbumId = albumId.ifBlank { savedMeta?.albumId.orEmpty() }
+        val effAlbumIdx = if (albumId.isNotBlank()) albumIndex else (savedMeta?.albumIndex ?: 0)
+        val effAlbumTot = if (albumId.isNotBlank()) albumTotal else (savedMeta?.albumTotal ?: 0)
 
-                    val chunkPacket = RelayPacket(
-                        packetId = "fck_${msgId.take(8)}_$chunkIndex",
-                        kind = PacketKind.FILE_CHUNK,
-                        senderId = senderId,
-                        senderName = senderName,
-                        senderPublicKeyBase64 = crypto.getLocalPublicKeyBase64(),
-                        recipientId = recipientId,
-                        messageType = type,
-                        mediaDataBase64 = encoded,
-                        mediaName = displayName,
-                        mediaSizeBytes = totalBytes,
-                        transferId = msgId,
-                        chunkIndex = chunkIndex,
-                        totalChunks = totalChunks,
-                        hopCount = 1,
-                        ttl = 1,
-                        timestampMillis = now,
-                    )
-                    val ok = p2pEngine.transmitPacket(chunkPacket)
-                    if (!ok) {
-                        ackWaiter.cancel()
-                        RelayEngineHolder.clearTransferProgress(msgId)
-                        dao.updateMessageState(msgId, DeliveryState.FAILED)
-                        return@withContext false
-                    }
+        mediaSendMutex.withLock {
+            if (!p2pEngine.isSessionLive()) {
+                dao.updateMessageState(msgId, DeliveryState.QUEUED)
+                return@withLock true
+            }
+            dao.updateMessageState(msgId, DeliveryState.SENDING)
+            val recipientId = if (chat.peerId.startsWith("node-")) chat.peerId else "DIRECT"
+            val totalChunks = ((totalBytes + FILE_CHUNK_SIZE - 1) / FILE_CHUNK_SIZE).toInt().coerceAtLeast(1)
 
-                    bytesSent += read
-                    chunkIndex++
-                    // Cap at 99% until receiver confirms 100% written to disk via ACK!
-                    val pct = ((bytesSent * 99L) / totalBytes).toInt().coerceIn(1, 99)
-                    if (pct != lastPublishedPercent || bytesSent >= totalBytes) {
-                        lastPublishedPercent = pct
-                        RelayEngineHolder.updateTransferProgress(
-                            TransferProgress(
-                                messageId = msgId,
-                                bytesTransferred = bytesSent,
-                                totalBytes = totalBytes,
-                                percent = pct,
-                                isOutgoing = true,
-                            ),
-                        )
-                    }
+            RelayEngineHolder.updateTransferProgress(
+                TransferProgress(
+                    messageId = msgId,
+                    bytesTransferred = 0L,
+                    totalBytes = totalBytes,
+                    percent = 0,
+                    isOutgoing = true,
+                ),
+            )
+
+            // Start listening for receiver's final ACK BEFORE sending FILE_COMPLETE so we never miss it
+            val ackWaiter = async(Dispatchers.IO) {
+                withTimeoutOrNull(30_000L) {
+                    p2pEngine.deliveredAcks.first { it == msgId }
                 }
             }
 
-            val completePacket = RelayPacket(
-                packetId = "fcp_${msgId.take(8)}",
-                kind = PacketKind.FILE_COMPLETE,
-                senderId = senderId,
-                senderName = senderName,
-                senderPublicKeyBase64 = crypto.getLocalPublicKeyBase64(),
-                recipientId = recipientId,
-                messageType = type,
-                mediaName = displayName,
-                mediaSizeBytes = totalBytes,
-                audioDurationSec = audioDurationSec,
-                transferId = msgId,
-                chunkIndex = chunkIndex,
-                totalChunks = totalChunks,
-                hopCount = 1,
-                ttl = 1,
-                timestampMillis = now,
-            )
-            if (!p2pEngine.transmitPacket(completePacket)) {
-                ackWaiter.cancel()
-                RelayEngineHolder.clearTransferProgress(msgId)
-                dao.updateMessageState(msgId, DeliveryState.FAILED)
-                return@withContext false
-            }
-
-            // Wait strictly for receiver ACK before showing 100% & delivery tick!
-            val acked = ackWaiter.await() != null
-            if (acked) {
-                RelayEngineHolder.updateTransferProgress(
-                    TransferProgress(
-                        messageId = msgId,
-                        bytesTransferred = totalBytes,
-                        totalBytes = totalBytes,
-                        percent = 100,
-                        isOutgoing = true,
-                        isComplete = true,
-                    ),
+            try {
+                val startPacket = RelayPacket(
+                    packetId = "fst_${msgId.take(8)}",
+                    kind = PacketKind.FILE_START,
+                    senderId = senderId,
+                    senderName = senderName,
+                    senderPublicKeyBase64 = crypto.getLocalPublicKeyBase64(),
+                    recipientId = recipientId,
+                    messageType = type,
+                    ciphertextBase64 = envelope.ciphertextBase64,
+                    ivBase64 = envelope.ivBase64,
+                    mediaName = displayName,
+                    mediaSizeBytes = totalBytes,
+                    audioDurationSec = audioDurationSec,
+                    replyToMessageId = effReplyId,
+                    replyToSenderName = effReplyName,
+                    replyToPreview = effReplyPrev,
+                    albumId = effAlbumId,
+                    albumIndex = effAlbumIdx,
+                    albumTotal = effAlbumTot,
+                    transferId = msgId,
+                    chunkIndex = 0,
+                    totalChunks = totalChunks,
+                    hopCount = 1,
+                    ttl = 1,
+                    timestampMillis = now,
                 )
-                dao.updateMessageState(msgId, DeliveryState.DELIVERED)
-                ioScope.launch {
-                    delay(900L)
+                if (!p2pEngine.transmitPacket(startPacket)) {
+                    ackWaiter.cancel()
                     RelayEngineHolder.clearTransferProgress(msgId)
+                    dao.updateMessageState(msgId, DeliveryState.QUEUED)
+                    return@withLock false
                 }
-                true
-            } else {
-                // Transfer did not finish receiver verification — do NOT show a delivery tick
+
+                val buffer = ByteArray(FILE_CHUNK_SIZE)
+                var bytesSent = 0L
+                var chunkIndex = 0
+                var lastPublishedPercent = 0
+
+                FileInputStream(file).use { input ->
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        val chunkBytes = if (read == buffer.size) buffer else buffer.copyOf(read)
+                        val encoded = Base64.encodeToString(chunkBytes, Base64.NO_WRAP)
+
+                        val chunkPacket = RelayPacket(
+                            packetId = "fck_${msgId.take(8)}_$chunkIndex",
+                            kind = PacketKind.FILE_CHUNK,
+                            senderId = senderId,
+                            senderName = senderName,
+                            senderPublicKeyBase64 = crypto.getLocalPublicKeyBase64(),
+                            recipientId = recipientId,
+                            messageType = type,
+                            mediaDataBase64 = encoded,
+                            mediaName = displayName,
+                            mediaSizeBytes = totalBytes,
+                            transferId = msgId,
+                            chunkIndex = chunkIndex,
+                            totalChunks = totalChunks,
+                            hopCount = 1,
+                            ttl = 1,
+                            timestampMillis = now,
+                        )
+                        val ok = p2pEngine.transmitPacket(chunkPacket)
+                        if (!ok) {
+                            ackWaiter.cancel()
+                            RelayEngineHolder.clearTransferProgress(msgId)
+                            dao.updateMessageState(msgId, DeliveryState.QUEUED)
+                            return@withLock false
+                        }
+
+                        bytesSent += read
+                        chunkIndex++
+                        // Cap at 99% until receiver confirms 100% written to disk via ACK!
+                        val pct = ((bytesSent * 99L) / totalBytes).toInt().coerceIn(1, 99)
+                        if (pct != lastPublishedPercent || bytesSent >= totalBytes) {
+                            lastPublishedPercent = pct
+                            RelayEngineHolder.updateTransferProgress(
+                                TransferProgress(
+                                    messageId = msgId,
+                                    bytesTransferred = bytesSent,
+                                    totalBytes = totalBytes,
+                                    percent = pct,
+                                    isOutgoing = true,
+                                ),
+                            )
+                        }
+                    }
+                }
+
+                val completePacket = RelayPacket(
+                    packetId = "fcp_${msgId.take(8)}",
+                    kind = PacketKind.FILE_COMPLETE,
+                    senderId = senderId,
+                    senderName = senderName,
+                    senderPublicKeyBase64 = crypto.getLocalPublicKeyBase64(),
+                    recipientId = recipientId,
+                    messageType = type,
+                    mediaName = displayName,
+                    mediaSizeBytes = totalBytes,
+                    audioDurationSec = audioDurationSec,
+                    albumId = effAlbumId,
+                    albumIndex = effAlbumIdx,
+                    albumTotal = effAlbumTot,
+                    transferId = msgId,
+                    chunkIndex = chunkIndex,
+                    totalChunks = totalChunks,
+                    hopCount = 1,
+                    ttl = 1,
+                    timestampMillis = now,
+                )
+                if (!p2pEngine.transmitPacket(completePacket)) {
+                    ackWaiter.cancel()
+                    RelayEngineHolder.clearTransferProgress(msgId)
+                    dao.updateMessageState(msgId, DeliveryState.QUEUED)
+                    return@withLock false
+                }
+
+                // Wait strictly for receiver ACK before showing 100% & delivery tick!
+                val acked = ackWaiter.await() != null
+                if (acked) {
+                    RelayEngineHolder.updateTransferProgress(
+                        TransferProgress(
+                            messageId = msgId,
+                            bytesTransferred = totalBytes,
+                            totalBytes = totalBytes,
+                            percent = 100,
+                            isOutgoing = true,
+                            isComplete = true,
+                        ),
+                    )
+                    dao.updateMessageState(msgId, DeliveryState.DELIVERED)
+                    ioScope.launch {
+                        delay(900L)
+                        RelayEngineHolder.clearTransferProgress(msgId)
+                    }
+                    true
+                } else {
+                    RelayEngineHolder.clearTransferProgress(msgId)
+                    dao.updateMessageState(msgId, DeliveryState.QUEUED)
+                    false
+                }
+            } catch (_: Throwable) {
+                ackWaiter.cancel()
                 RelayEngineHolder.clearTransferProgress(msgId)
-                dao.updateMessageState(msgId, DeliveryState.FAILED)
+                dao.updateMessageState(msgId, DeliveryState.QUEUED)
                 false
             }
-        } catch (_: Throwable) {
-            ackWaiter.cancel()
-            RelayEngineHolder.clearTransferProgress(msgId)
-            dao.updateMessageState(msgId, DeliveryState.FAILED)
-            false
         }
+    }
+
+    suspend fun flushPendingOutboxForPeer(peerId: String, deviceAddress: String) {
+        if (!p2pEngine.isSessionLive()) return
+        val chat = dao.getChatByPeerId(peerId)
+            ?: deviceAddress.takeIf { it.isNotBlank() && it != PLACEHOLDER_MAC }?.let { dao.getChatByDeviceAddress(it) }
+            ?: return
+        val pending = dao.getPendingOutgoingMessages(chat.chatId)
+        if (pending.isEmpty()) return
+
+        val profile = profileStore.profileFlow.first()
+        val localId = profile.nodeId.ifBlank { profileStore.ensureNodeId() }
+        val localName = profile.displayName.ifBlank { "OF Chat User" }
+
+        for (msg in pending) {
+            if (!p2pEngine.isSessionLive()) break
+            val meta = metaStore.getMeta(msg.messageId)
+            when (msg.type) {
+                MessageType.TEXT -> {
+                    sendTextMessage(
+                        chatId = msg.chatId,
+                        text = msg.textContent,
+                        senderId = localId,
+                        senderName = localName,
+                        replyToMessageId = meta?.replyToMessageId.orEmpty(),
+                        replyToSenderName = meta?.replyToSenderName.orEmpty(),
+                        replyToPreview = meta?.replyToPreview.orEmpty(),
+                        existingMessageId = msg.messageId,
+                    )
+                }
+
+                MessageType.IMAGE, MessageType.VIDEO, MessageType.FILE, MessageType.VOICE -> {
+                    val uri = msg.mediaUri ?: continue
+                    sendMediaMessage(
+                        chatId = msg.chatId,
+                        senderId = localId,
+                        senderName = localName,
+                        type = msg.type,
+                        label = msg.textContent,
+                        uri = uri,
+                        displayName = msg.mediaName ?: "attachment",
+                        sizeBytes = msg.mediaSizeBytes,
+                        audioDurationSec = msg.audioDurationSec,
+                        replyToMessageId = meta?.replyToMessageId.orEmpty(),
+                        replyToSenderName = meta?.replyToSenderName.orEmpty(),
+                        replyToPreview = meta?.replyToPreview.orEmpty(),
+                        albumId = meta?.albumId.orEmpty(),
+                        albumIndex = meta?.albumIndex ?: 0,
+                        albumTotal = meta?.albumTotal ?: 0,
+                        existingMessageId = msg.messageId,
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun sendReaction(
+        chatId: String,
+        messageId: String,
+        emoji: String,
+        senderId: String,
+    ): Boolean {
+        metaStore.setReaction(messageId, senderId, emoji)
+        val chat = dao.getChatById(chatId)
+        val recipientId = if (chat?.peerId?.startsWith("node-") == true) chat.peerId else "DIRECT"
+        return p2pEngine.sendReaction(messageId, emoji, recipientId)
+    }
+
+    suspend fun handleIncomingReaction(packet: RelayPacket): IncomingMessageInfo? {
+        if (packet.targetMessageId.isBlank()) return null
+        metaStore.setReaction(packet.targetMessageId, packet.senderId, packet.reactionEmoji)
+        if (packet.reactionEmoji.isBlank()) return null
+        val chatId = openOrCreatePeerChat(
+            peerId = packet.senderId,
+            peerName = packet.senderName,
+            deviceAddress = packet.senderDeviceAddress,
+            peerPubKey = packet.senderPublicKeyBase64,
+            preferIncomingDisplayName = true,
+        )
+        val existingChat = dao.getChatById(chatId)
+        val targetMsg = dao.getMessageById(packet.targetMessageId)
+        val snippet = targetMsg?.textContent?.take(36)?.let { " \"$it\"" }.orEmpty()
+        val peerName = existingChat?.peerName?.ifBlank { packet.senderName } ?: packet.senderName.ifBlank { "OF Chat Peer" }
+        return IncomingMessageInfo(
+            chatId = chatId,
+            senderName = peerName,
+            previewText = "Reacted ${packet.reactionEmoji} to your message$snippet",
+            isLocked = existingChat?.lockEnabled == true,
+        )
     }
 
     suspend fun handleIncomingFileSignal(packet: RelayPacket): IncomingMessageInfo? = withContext(Dispatchers.IO) {
@@ -601,6 +765,7 @@ class RelayRepository(
 
                 val folder = when (packet.messageType) {
                     MessageType.IMAGE -> "chat_images"
+                    MessageType.VIDEO -> "chat_videos"
                     MessageType.VOICE -> "voice_notes"
                     else -> "chat_files"
                 }
@@ -608,6 +773,7 @@ class RelayRepository(
                 val cleanName = packet.mediaName.ifBlank {
                     when (packet.messageType) {
                         MessageType.IMAGE -> "photo_${transferId.take(6)}.jpg"
+                        MessageType.VIDEO -> "video_${transferId.take(6)}.mp4"
                         MessageType.VOICE -> "voice_${transferId.take(6)}.m4a"
                         else -> "file_${transferId.take(6)}.bin"
                     }
@@ -636,6 +802,7 @@ class RelayRepository(
 
                 val displayText = when (packet.messageType) {
                     MessageType.IMAGE -> "Photo • $cleanName"
+                    MessageType.VIDEO -> "Video • $cleanName"
                     MessageType.VOICE -> "Voice note"
                     else -> cleanName
                 }
@@ -657,6 +824,15 @@ class RelayRepository(
                         deliveryState = DeliveryState.SENDING,
                         timestampMillis = packet.timestampMillis,
                     ),
+                )
+                metaStore.setReplyAndAlbum(
+                    messageId = transferId,
+                    replyToMessageId = packet.replyToMessageId,
+                    replyToSenderName = packet.replyToSenderName,
+                    replyToPreview = packet.replyToPreview,
+                    albumId = packet.albumId,
+                    albumIndex = packet.albumIndex,
+                    albumTotal = packet.albumTotal,
                 )
                 RelayEngineHolder.updateTransferProgress(
                     TransferProgress(
@@ -741,6 +917,7 @@ class RelayRepository(
 
                 val displayText = when (transfer.messageType) {
                     MessageType.IMAGE -> "Photo • ${transfer.displayName}"
+                    MessageType.VIDEO -> "Video • ${transfer.displayName}"
                     MessageType.VOICE -> "Voice note"
                     else -> transfer.displayName
                 }
@@ -867,6 +1044,7 @@ class RelayRepository(
                 val bytes = Base64.decode(packet.mediaDataBase64, Base64.NO_WRAP)
                 val folder = when (packet.messageType) {
                     MessageType.IMAGE -> "chat_images"
+                    MessageType.VIDEO -> "chat_videos"
                     MessageType.VOICE -> "voice_notes"
                     else -> "chat_files"
                 }
@@ -880,6 +1058,7 @@ class RelayRepository(
 
         val displayText = when (packet.messageType) {
             MessageType.IMAGE -> "Photo • ${packet.mediaName}"
+            MessageType.VIDEO -> "Video • ${packet.mediaName}"
             MessageType.VOICE -> "Voice note"
             MessageType.FILE -> packet.mediaName.ifBlank { "File" }
             else -> plaintext
@@ -911,6 +1090,15 @@ class RelayRepository(
                 deliveryState = DeliveryState.DELIVERED,
                 timestampMillis = packet.timestampMillis,
             ),
+        )
+        metaStore.setReplyAndAlbum(
+            messageId = packet.packetId,
+            replyToMessageId = packet.replyToMessageId,
+            replyToSenderName = packet.replyToSenderName,
+            replyToPreview = packet.replyToPreview,
+            albumId = packet.albumId,
+            albumIndex = packet.albumIndex,
+            albumTotal = packet.albumTotal,
         )
         dao.updateChatPreview(chatId, displayText, packet.timestampMillis, unread)
 
@@ -944,7 +1132,10 @@ class RelayRepository(
         dao.deleteChat(chatId)
     }
 
-    suspend fun deleteMessage(messageId: String) = dao.deleteMessage(messageId)
+    suspend fun deleteMessage(messageId: String) {
+        dao.deleteMessage(messageId)
+        metaStore.removeMessage(messageId)
+    }
 
     suspend fun exportBackup(uri: Uri, profile: LocalProfile): Result<Int> {
         val payload = BackupPayload(

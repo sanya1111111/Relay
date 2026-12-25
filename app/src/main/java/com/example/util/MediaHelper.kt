@@ -176,6 +176,56 @@ object MediaHelper {
         }
     }
 
+    fun isVideoUri(context: Context, uri: Uri): Boolean {
+        val mime = context.contentResolver.getType(uri).orEmpty()
+        if (mime.startsWith("video/")) return true
+        val ext = uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase(Locale.US).orEmpty()
+        return ext in setOf("mp4", "mkv", "mov", "webm", "3gp", "avi")
+    }
+
+    fun saveVideoToGallery(context: Context, uriString: String, displayName: String): Result<String> = runCatching {
+        val file = resolveLocalFile(uriString) ?: error("Video not available yet.")
+        val cleanName = displayName.ifBlank { "OFChat_${System.currentTimeMillis()}.mp4" }
+        val mime = guessMimeType(cleanName).let { if (it.startsWith("video/")) it else "video/mp4" }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, cleanName)
+                put(MediaStore.Video.Media.MIME_TYPE, mime)
+                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/OF Chat")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                ?: error("Could not create video gallery entry.")
+            resolver.openOutputStream(uri)?.use { out ->
+                FileInputStream(file).use { input -> input.copyTo(out) }
+            } ?: error("Could not write video.")
+            values.clear()
+            values.put(MediaStore.Video.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            "Saved to Movies/OF Chat/$cleanName"
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "OF Chat")
+            dir.mkdirs()
+            val outFile = File(dir, cleanName.replace(Regex("[^a-zA-Z0-9._-]"), "_"))
+            file.copyTo(outFile, overwrite = true)
+            "Saved to Movies/OF Chat/${outFile.name}"
+        }
+    }
+
+    fun saveMediaToPublic(
+        context: Context,
+        messageType: String,
+        uriString: String,
+        displayName: String,
+    ): Result<String> = when (messageType) {
+        com.example.data.db.MessageType.IMAGE -> saveImageToGallery(context, uriString, displayName)
+        com.example.data.db.MessageType.VIDEO -> saveVideoToGallery(context, uriString, displayName)
+        else -> saveFileToDownloads(context, uriString, displayName)
+    }
+
     fun formatBytes(bytes: Long): String {
         if (bytes <= 0L) return "0 B"
         val kb = bytes / 1024.0

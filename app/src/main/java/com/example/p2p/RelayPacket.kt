@@ -20,6 +20,7 @@ object PacketKind {
     const val FILE_START = "FILE_START"
     const val FILE_CHUNK = "FILE_CHUNK"
     const val FILE_COMPLETE = "FILE_COMPLETE"
+    const val REACT = "REACT"
 }
 
 /**
@@ -48,6 +49,15 @@ data class RelayPacket(
     val ttl: Int = 4,
     val visitedNodes: List<String> = emptyList(),
     val isTyping: Boolean = false,
+    val activityType: String = "TYPING",
+    val targetMessageId: String = "",
+    val reactionEmoji: String = "",
+    val replyToMessageId: String = "",
+    val replyToSenderName: String = "",
+    val replyToPreview: String = "",
+    val albumId: String = "",
+    val albumIndex: Int = 0,
+    val albumTotal: Int = 0,
     val transferId: String = "",
     val chunkIndex: Int = 0,
     val totalChunks: Int = 0,
@@ -75,6 +85,15 @@ data class RelayPacket(
             put("ttl", ttl)
             put("visitedNodes", JSONArray(visitedNodes))
             put("isTyping", isTyping)
+            put("activityType", activityType)
+            put("targetMessageId", targetMessageId)
+            put("reactionEmoji", reactionEmoji)
+            put("replyToMessageId", replyToMessageId)
+            put("replyToSenderName", replyToSenderName)
+            put("replyToPreview", replyToPreview)
+            put("albumId", albumId)
+            put("albumIndex", albumIndex)
+            put("albumTotal", albumTotal)
             put("transferId", transferId)
             put("chunkIndex", chunkIndex)
             put("totalChunks", totalChunks)
@@ -111,6 +130,15 @@ data class RelayPacket(
                 ttl = obj.optInt("ttl", 4),
                 visitedNodes = visited,
                 isTyping = obj.optBoolean("isTyping", false),
+                activityType = obj.optString("activityType", "TYPING"),
+                targetMessageId = obj.optString("targetMessageId"),
+                reactionEmoji = obj.optString("reactionEmoji"),
+                replyToMessageId = obj.optString("replyToMessageId"),
+                replyToSenderName = obj.optString("replyToSenderName"),
+                replyToPreview = obj.optString("replyToPreview"),
+                albumId = obj.optString("albumId"),
+                albumIndex = obj.optInt("albumIndex", 0),
+                albumTotal = obj.optInt("albumTotal", 0),
                 transferId = obj.optString("transferId"),
                 chunkIndex = obj.optInt("chunkIndex", 0),
                 totalChunks = obj.optInt("totalChunks", 0),

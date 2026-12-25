@@ -1,6 +1,9 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.BackHandler
@@ -8,27 +11,33 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -42,12 +51,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Call
@@ -60,6 +67,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Mic
@@ -67,7 +75,6 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Videocam
@@ -96,33 +103,35 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.data.MessageMeta
 import com.example.data.RequestStatus
 import com.example.data.db.ChatThreadEntity
 import com.example.data.db.DeliveryState
-import com.example.data.db.LinkType
 import com.example.data.db.MessageEntity
 import com.example.data.db.MessageType
 import com.example.p2p.EnvironmentMonitor
@@ -146,6 +155,22 @@ import com.example.util.EmojiUtils
 import com.example.util.MediaHelper
 import com.example.util.VoiceNotePlayer
 import com.example.util.VoiceNoteRecorder
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private sealed class ChatListItem {
+    abstract val key: String
+
+    data class SingleMessage(val message: MessageEntity) : ChatListItem() {
+        override val key: String = "msg_${message.messageId}"
+    }
+
+    data class PhotoAlbum(val albumId: String, val photos: List<MessageEntity>) : ChatListItem() {
+        override val key: String = "alb_${albumId}_${photos.first().messageId}"
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -156,21 +181,32 @@ fun ChatScreen(
     isPeerConnected: Boolean,
     isPeerConnecting: Boolean,
     isPeerTyping: Boolean = false,
+    peerActivity: String? = null,
+    messageMeta: Map<String, MessageMeta> = emptyMap(),
+    chatsForForward: List<ChatThreadEntity> = emptyList(),
+    localNodeId: String = "",
     transferProgress: Map<String, TransferProgress> = emptyMap(),
     approvalStatus: RequestStatus? = null,
     onAcceptRequest: () -> Unit = {},
     onRejectRequest: () -> Unit = {},
     onSendRequest: () -> Unit = {},
     onComposerTextChanged: (String) -> Unit = {},
+    onRecordingChanged: (Boolean) -> Unit = {},
     onConnectPeer: () -> Unit,
     onDisconnectPeer: () -> Unit,
     onBack: () -> Unit,
     onVerifyPin: (String) -> Boolean,
     onBiometricUnlocked: () -> Unit,
     onSendText: (String) -> Unit,
+    onSendTextWithReply: (String, MessageEntity?) -> Unit = { txt, _ -> onSendText(txt) },
     onSendImage: (Uri) -> Unit,
     onSendFile: (Uri) -> Unit,
+    onSendMediaBatch: (List<Uri>, MessageEntity?) -> Unit = { uris, _ -> uris.forEach(onSendImage) },
+    onSendFilesBatch: (List<Uri>, MessageEntity?) -> Unit = { uris, _ -> uris.forEach(onSendFile) },
     onSendVoiceNote: (String, String, Int) -> Unit,
+    onSendVoiceNoteWithReply: (String, String, Int, MessageEntity?) -> Unit = { u, n, d, _ -> onSendVoiceNote(u, n, d) },
+    onToggleReaction: (messageId: String, emoji: String) -> Unit = { _, _ -> },
+    onForwardMessage: (targetChatId: String, message: MessageEntity) -> Unit = { _, _ -> },
     onStartCall: (isVideo: Boolean) -> Unit,
     onSelectTheme: (String) -> Unit,
     onEnableLock: (pin: String, biometric: Boolean) -> Unit,
@@ -202,6 +238,7 @@ fun ChatScreen(
     }
 
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     var composerText by remember { mutableStateOf("") }
     var showMenu by remember { mutableStateOf(false) }
@@ -209,34 +246,54 @@ fun ChatScreen(
     var showThemeSheet by remember { mutableStateOf(false) }
     var showLockDialog by remember { mutableStateOf(false) }
     var showSafetyDialog by remember { mutableStateOf(false) }
-    var previewPhotoMessage by remember { mutableStateOf<MessageEntity?>(null) }
+
+    var replyTarget by remember { mutableStateOf<MessageEntity?>(null) }
+    var actionTargetMessage by remember { mutableStateOf<MessageEntity?>(null) }
+    var fullEmojiTargetMessage by remember { mutableStateOf<MessageEntity?>(null) }
+    var forwardTargetMessage by remember { mutableStateOf<MessageEntity?>(null) }
+    var albumGalleryPhotos by remember { mutableStateOf<List<MessageEntity>?>(null) }
+    var viewerState by remember { mutableStateOf<Pair<List<MessageEntity>, Int>?>(null) }
 
     val voiceRecorder = remember { VoiceNoteRecorder(context) }
     val voicePlayer = remember { VoiceNotePlayer() }
     var isRecording by remember { mutableStateOf(false) }
     var playingMessageId by remember { mutableStateOf<String?>(null) }
 
+    LaunchedEffect(isRecording) {
+        if (isRecording) {
+            while (isRecording) {
+                onRecordingChanged(true)
+                delay(4_000L)
+            }
+        } else {
+            onRecordingChanged(false)
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
+            onRecordingChanged(false)
             voiceRecorder.stopAndDiscard()
             voicePlayer.stop()
         }
     }
 
-    val imagePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia(),
-    ) { uri ->
-        if (uri != null) {
-            onSendImage(uri)
+    val mediaBatchPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            onSendMediaBatch(uris, replyTarget)
+            replyTarget = null
             showAttachBar = false
         }
     }
 
-    val filePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) {
-            onSendFile(uri)
+    val fileBatchPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            onSendFilesBatch(uris, replyTarget)
+            replyTarget = null
             showAttachBar = false
         }
     }
@@ -253,9 +310,59 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+    // Group consecutive album photos into a single WhatsApp/Messenger collage item
+    val chatItems = remember(messages, messageMeta) {
+        val result = ArrayList<ChatListItem>(messages.size)
+        var i = 0
+        while (i < messages.size) {
+            val msg = messages[i]
+            val meta = messageMeta[msg.messageId]
+            if (msg.type == MessageType.IMAGE && meta != null && meta.albumId.isNotBlank()) {
+                val albumId = meta.albumId
+                val group = mutableListOf(msg)
+                var j = i + 1
+                while (j < messages.size) {
+                    val next = messages[j]
+                    val nextMeta = messageMeta[next.messageId]
+                    if (next.type == MessageType.IMAGE &&
+                        nextMeta?.albumId == albumId &&
+                        next.isOutgoing == msg.isOutgoing
+                    ) {
+                        group.add(next)
+                        j++
+                    } else {
+                        break
+                    }
+                }
+                if (group.size >= 2) {
+                    group.sortBy { messageMeta[it.messageId]?.albumIndex ?: 0 }
+                    result.add(ChatListItem.PhotoAlbum(albumId = albumId, photos = group))
+                } else {
+                    result.add(ChatListItem.SingleMessage(msg))
+                }
+                i = j
+            } else {
+                result.add(ChatListItem.SingleMessage(msg))
+                i++
+            }
+        }
+        result
+    }
+
+    val itemIndexByMessageId = remember(chatItems) {
+        val map = HashMap<String, Int>()
+        chatItems.forEachIndexed { idx, item ->
+            when (item) {
+                is ChatListItem.SingleMessage -> map[item.message.messageId] = idx
+                is ChatListItem.PhotoAlbum -> item.photos.forEach { map[it.messageId] = idx }
+            }
+        }
+        map
+    }
+
+    LaunchedEffect(chatItems.size) {
+        if (chatItems.isNotEmpty()) {
+            listState.animateScrollToItem(chatItems.lastIndex)
         }
     }
 
@@ -263,6 +370,31 @@ fun ChatScreen(
     val emojiPreview = remember(composerText) { EmojiUtils.analyze(composerText) }
     val isApproved = approvalStatus == RequestStatus.ACCEPTED
     val canCall = isPeerConnected && isApproved
+    val isPeerRecording = peerActivity == "RECORDING"
+    val isPeerTypingNow = peerActivity == "TYPING" || (peerActivity == null && isPeerTyping)
+
+    val scrollToMessage: (String) -> Unit = { targetId ->
+        val idx = itemIndexByMessageId[targetId]
+        if (idx != null) {
+            scope.launch { listState.animateScrollToItem(idx) }
+        }
+    }
+
+    val saveAllPhotos: (List<MessageEntity>) -> Unit = { photos ->
+        var saved = 0
+        photos.forEach { photo ->
+            val uri = photo.mediaUri
+            if (!uri.isNullOrBlank()) {
+                val res = MediaHelper.saveImageToGallery(
+                    context = context,
+                    uriString = uri,
+                    displayName = photo.mediaName ?: "photo_${photo.messageId.take(6)}.jpg",
+                )
+                if (res.isSuccess) saved++
+            }
+        }
+        onNotify(if (saved > 0) "Saved $saved photo(s) to Pictures/OF Chat." else "No photos ready to save yet.")
+    }
 
     LaunchedEffect(isApproved) {
         if (!isApproved) showAttachBar = false
@@ -335,7 +467,8 @@ fun ChatScreen(
                         approvalStatus == RequestStatus.REJECTED -> "Request rejected"
                         approvalStatus == RequestStatus.PENDING_INCOMING -> "Connection request — accept to chat"
                         approvalStatus == RequestStatus.PENDING_OUTGOING -> "Pending approval…"
-                        isPeerConnected && isPeerTyping -> "Typing…"
+                        isPeerConnected && isPeerRecording -> "Recording voice…"
+                        isPeerConnected && isPeerTypingNow -> "Typing…"
                         isPeerConnected && isApproved -> "Accepted • Direct Wi-Fi P2P • E2EE"
                         isPeerConnected -> "Connected • Approval required"
                         isPeerConnecting -> "Connecting…"
@@ -348,12 +481,12 @@ fun ChatScreen(
                             approvalStatus == RequestStatus.REJECTED -> StatusDanger
                             approvalStatus == RequestStatus.PENDING_INCOMING ||
                                 approvalStatus == RequestStatus.PENDING_OUTGOING -> StatusWarning
-                            isPeerConnected && isPeerTyping -> palette.accent
+                            isPeerConnected && (isPeerRecording || isPeerTypingNow) -> palette.accent
                             isPeerConnected && isApproved -> StatusReady
                             isPeerConnecting -> StatusWarning
                             else -> StatusDanger
                         },
-                        fontWeight = if (isPeerConnected && isPeerTyping) FontWeight.SemiBold else FontWeight.Normal,
+                        fontWeight = if (isPeerConnected && (isPeerRecording || isPeerTypingNow)) FontWeight.SemiBold else FontWeight.Normal,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -674,54 +807,99 @@ fun ChatScreen(
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                items(items = messages, key = { it.messageId }) { msg ->
-                    MessageBubbleRow(
-                        message = msg,
-                        progress = transferProgress[msg.messageId],
-                        palette = palette,
-                        isPlayingVoice = playingMessageId == msg.messageId,
-                        onOpenPhoto = { previewPhotoMessage = msg },
-                        onDownloadPhoto = {
-                            val uri = msg.mediaUri ?: return@MessageBubbleRow
-                            val res = MediaHelper.saveImageToGallery(
-                                context = context,
-                                uriString = uri,
-                                displayName = msg.mediaName ?: "photo_${msg.messageId.take(6)}.jpg",
-                            )
-                            onNotify(
-                                res.getOrElse { "Could not save photo: ${it.message ?: "error"}" },
-                            )
-                        },
-                        onOpenFile = {
-                            val uri = msg.mediaUri ?: return@MessageBubbleRow
-                            val res = MediaHelper.openFileWithSystem(context, uri, msg.mediaName)
-                            res.onFailure {
-                                onNotify("No app found to open this file. Tap Download to save it.")
+                items(items = chatItems, key = { it.key }) { item ->
+                    when (item) {
+                        is ChatListItem.PhotoAlbum -> {
+                            val firstMeta = messageMeta[item.photos.first().messageId]
+                            SwipeToReplyContainer(
+                                isOutgoing = item.photos.first().isOutgoing,
+                                enabled = isApproved,
+                                accentColor = palette.accent,
+                                onSwipeReply = { replyTarget = item.photos.first() },
+                            ) {
+                                PhotoAlbumCard(
+                                    photos = item.photos,
+                                    firstMeta = firstMeta,
+                                    messageMeta = messageMeta,
+                                    transferProgress = transferProgress,
+                                    palette = palette,
+                                    localNodeId = localNodeId,
+                                    onOpenPhotoAt = { idx -> viewerState = Pair(item.photos, idx) },
+                                    onOpenGallery = { albumGalleryPhotos = item.photos },
+                                    onLongPressPhoto = { photo -> actionTargetMessage = photo },
+                                    onTapReplyQuote = scrollToMessage,
+                                    onToggleReaction = { msgId, emoji -> onToggleReaction(msgId, emoji) },
+                                )
                             }
-                        },
-                        onDownloadFile = {
-                            val uri = msg.mediaUri ?: return@MessageBubbleRow
-                            val res = MediaHelper.saveFileToDownloads(
-                                context = context,
-                                uriString = uri,
-                                displayName = msg.mediaName ?: "file_${msg.messageId.take(6)}",
-                            )
-                            onNotify(
-                                res.getOrElse { "Could not save file: ${it.message ?: "error"}" },
-                            )
-                        },
-                        onTogglePlayVoice = {
-                            val uri = msg.mediaUri ?: return@MessageBubbleRow
-                            val nowPlaying = voicePlayer.toggle(msg.messageId, uri) {
-                                playingMessageId = null
+                        }
+
+                        is ChatListItem.SingleMessage -> {
+                            val msg = item.message
+                            val meta = messageMeta[msg.messageId]
+                            val canSwipe = isApproved && msg.type != MessageType.SYSTEM
+                            SwipeToReplyContainer(
+                                isOutgoing = msg.isOutgoing,
+                                enabled = canSwipe,
+                                accentColor = palette.accent,
+                                onSwipeReply = { replyTarget = msg },
+                            ) {
+                                MessageBubbleRow(
+                                    message = msg,
+                                    meta = meta,
+                                    progress = transferProgress[msg.messageId],
+                                    palette = palette,
+                                    localNodeId = localNodeId,
+                                    isPlayingVoice = playingMessageId == msg.messageId,
+                                    onLongPress = {
+                                        if (msg.type != MessageType.SYSTEM) {
+                                            actionTargetMessage = msg
+                                        }
+                                    },
+                                    onTapReplyQuote = scrollToMessage,
+                                    onToggleReaction = { emoji -> onToggleReaction(msg.messageId, emoji) },
+                                    onOpenPhoto = { viewerState = Pair(listOf(msg), 0) },
+                                    onDownloadPhoto = {
+                                        val uri = msg.mediaUri ?: return@MessageBubbleRow
+                                        val res = MediaHelper.saveMediaToPublic(
+                                            context = context,
+                                            messageType = msg.type,
+                                            uriString = uri,
+                                            displayName = msg.mediaName ?: "photo_${msg.messageId.take(6)}.jpg",
+                                        )
+                                        onNotify(res.getOrElse { "Could not save media: ${it.message ?: "error"}" })
+                                    },
+                                    onOpenFile = {
+                                        val uri = msg.mediaUri ?: return@MessageBubbleRow
+                                        val res = MediaHelper.openFileWithSystem(context, uri, msg.mediaName)
+                                        res.onFailure {
+                                            onNotify("No app found to open this file. Tap Download to save it.")
+                                        }
+                                    },
+                                    onDownloadFile = {
+                                        val uri = msg.mediaUri ?: return@MessageBubbleRow
+                                        val res = MediaHelper.saveMediaToPublic(
+                                            context = context,
+                                            messageType = msg.type,
+                                            uriString = uri,
+                                            displayName = msg.mediaName ?: "file_${msg.messageId.take(6)}",
+                                        )
+                                        onNotify(res.getOrElse { "Could not save file: ${it.message ?: "error"}" })
+                                    },
+                                    onTogglePlayVoice = {
+                                        val uri = msg.mediaUri ?: return@MessageBubbleRow
+                                        val nowPlaying = voicePlayer.toggle(msg.messageId, uri) {
+                                            playingMessageId = null
+                                        }
+                                        playingMessageId = if (nowPlaying) msg.messageId else null
+                                    },
+                                )
                             }
-                            playingMessageId = if (nowPlaying) msg.messageId else null
-                        },
-                    )
+                        }
+                    }
                 }
-                if (isPeerConnected && isPeerTyping) {
-                    item(key = "typing_indicator") {
-                        TypingIndicatorBubble(palette = palette)
+                if (isPeerConnected && (isPeerRecording || isPeerTypingNow)) {
+                    item(key = "activity_indicator") {
+                        ActivityIndicatorBubble(palette = palette, isRecording = isPeerRecording)
                     }
                 }
             }
@@ -739,19 +917,19 @@ fun ChatScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         AttachChip(
                             icon = Icons.Rounded.Image,
-                            label = "Photo",
+                            label = "Photos/Videos",
                             tint = palette.accent,
                             onClick = {
-                                imagePicker.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                mediaBatchPicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
                                 )
                             },
                         )
                         AttachChip(
                             icon = Icons.AutoMirrored.Rounded.InsertDriveFile,
-                            label = "File",
+                            label = "Files",
                             tint = palette.accent,
-                            onClick = { filePicker.launch(arrayOf("*/*")) },
+                            onClick = { fileBatchPicker.launch(arrayOf("*/*")) },
                         )
                         AttachChip(
                             icon = Icons.Rounded.Palette,
@@ -772,7 +950,8 @@ fun ChatScreen(
                                     .background(Color(0x14FFFFFF))
                                     .border(0.6.dp, GlassHairline, RoundedCornerShape(12.dp))
                                     .clickable {
-                                        onSendText(emoji)
+                                        onSendTextWithReply(emoji, replyTarget)
+                                        replyTarget = null
                                         showAttachBar = false
                                     },
                                 contentAlignment = Alignment.Center,
@@ -796,6 +975,64 @@ fun ChatScreen(
                     color = if (emojiPreview.isJumbo) palette.accent else TextTertiary,
                     modifier = Modifier.padding(start = 18.dp, bottom = 4.dp),
                 )
+            }
+
+            // Reply quote preview bar above composer
+            AnimatedVisibility(visible = replyTarget != null) {
+                replyTarget?.let { target ->
+                    val senderLabel = if (target.isOutgoing) "You" else chat.peerName
+                    val previewText = when (target.type) {
+                        MessageType.IMAGE -> "Photo"
+                        MessageType.VIDEO -> "Video"
+                        MessageType.VOICE -> "Voice note"
+                        MessageType.FILE -> target.mediaName ?: "File"
+                        else -> target.textContent
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.backgroundBase.copy(alpha = 0.94f))
+                            .border(0.5.dp, GlassHairline)
+                            .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)
+                            .testTag("reply_preview_bar"),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(palette.accent),
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Replying to $senderLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.accent,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = previewText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        IconButton(
+                            onClick = { replyTarget = null },
+                            modifier = Modifier.testTag("reply_preview_close"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Cancel reply",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
             }
 
             // Composer bar (locked until connection request is Accepted)
@@ -892,7 +1129,8 @@ fun ChatScreen(
                                 val text = composerText
                                 composerText = ""
                                 onComposerTextChanged("")
-                                onSendText(text)
+                                onSendTextWithReply(text, replyTarget)
+                                replyTarget = null
                             }
                             .testTag("chat_send_button"),
                         contentAlignment = Alignment.Center,
@@ -922,11 +1160,13 @@ fun ChatScreen(
                                     isRecording = false
                                     val saved = voiceRecorder.stopAndSave()
                                     if (saved != null) {
-                                        onSendVoiceNote(
+                                        onSendVoiceNoteWithReply(
                                             saved.internalUri,
                                             saved.displayName,
                                             saved.sizeBytes.toInt().coerceAtLeast(1),
+                                            replyTarget,
                                         )
+                                        replyTarget = null
                                     } else {
                                         onNotify("Voice note was too short or failed to record.")
                                     }
@@ -1082,25 +1322,100 @@ fun ChatScreen(
         )
     }
 
-    // Full-screen zoomable Photo Viewer with Download & Open actions
-    previewPhotoMessage?.let { photoMsg ->
-        val photoUri = photoMsg.mediaUri
-        if (!photoUri.isNullOrBlank()) {
-            PhotoViewerDialog(
-                title = photoMsg.mediaName ?: "Photo",
-                mediaUri = photoUri,
+    // Long-press message action menu (5 quick emojis + '+' + Reply / Copy / Forward)
+    actionTargetMessage?.let { target ->
+        val currentEmoji = messageMeta[target.messageId]?.reactions?.get(localNodeId).orEmpty()
+        MessageActionDialog(
+            message = target,
+            currentReaction = currentEmoji,
+            accentColor = palette.accent,
+            onDismiss = { actionTargetMessage = null },
+            onReact = { emoji ->
+                onToggleReaction(target.messageId, emoji)
+                actionTargetMessage = null
+            },
+            onOpenFullEmojiPicker = {
+                fullEmojiTargetMessage = target
+                actionTargetMessage = null
+            },
+            onReply = {
+                replyTarget = target
+                actionTargetMessage = null
+            },
+            onCopy = {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("OF Chat", target.textContent))
+                onNotify("Copied to clipboard.")
+                actionTargetMessage = null
+            },
+            onForward = {
+                forwardTargetMessage = target
+                actionTargetMessage = null
+            },
+        )
+    }
+
+    // Full categorized emoji grid reaction picker
+    fullEmojiTargetMessage?.let { target ->
+        val currentEmoji = messageMeta[target.messageId]?.reactions?.get(localNodeId).orEmpty()
+        FullEmojiPickerDialog(
+            currentReaction = currentEmoji,
+            accentColor = palette.accent,
+            onDismiss = { fullEmojiTargetMessage = null },
+            onPickEmoji = { emoji ->
+                onToggleReaction(target.messageId, emoji)
+                fullEmojiTargetMessage = null
+            },
+        )
+    }
+
+    // Forward message to another chat picker
+    forwardTargetMessage?.let { target ->
+        ForwardMessageDialog(
+            chats = chatsForForward,
+            accentColor = palette.accent,
+            onDismiss = { forwardTargetMessage = null },
+            onSelectChat = { targetChatId ->
+                onForwardMessage(targetChatId, target)
+                forwardTargetMessage = null
+            },
+        )
+    }
+
+    // Album Gallery Grid Dialog with Save All
+    albumGalleryPhotos?.let { photos ->
+        AlbumGalleryDialog(
+            photos = photos,
+            accentColor = palette.accent,
+            onDismiss = { albumGalleryPhotos = null },
+            onOpenPhotoAt = { idx ->
+                viewerState = Pair(photos, idx)
+            },
+            onSaveAll = { saveAllPhotos(photos) },
+        )
+    }
+
+    // Full-screen swipeable HorizontalPager Photo Viewer with zoom, Save One, Save All & Open External
+    viewerState?.let { (photos, initialIdx) ->
+        if (photos.isNotEmpty()) {
+            SwipeablePhotoViewerDialog(
+                photos = photos,
+                initialIndex = initialIdx,
                 accentColor = palette.accent,
-                onDismiss = { previewPhotoMessage = null },
-                onDownload = {
+                onDismiss = { viewerState = null },
+                onDownloadOne = { photoMsg ->
+                    val uri = photoMsg.mediaUri ?: return@SwipeablePhotoViewerDialog
                     val res = MediaHelper.saveImageToGallery(
                         context = context,
-                        uriString = photoUri,
+                        uriString = uri,
                         displayName = photoMsg.mediaName ?: "photo_${photoMsg.messageId.take(6)}.jpg",
                     )
                     onNotify(res.getOrElse { "Could not save photo: ${it.message ?: "error"}" })
                 },
-                onOpenExternal = {
-                    val res = MediaHelper.openFileWithSystem(context, photoUri, photoMsg.mediaName)
+                onDownloadAll = { saveAllPhotos(photos) },
+                onOpenExternal = { photoMsg ->
+                    val uri = photoMsg.mediaUri ?: return@SwipeablePhotoViewerDialog
+                    val res = MediaHelper.openFileWithSystem(context, uri, photoMsg.mediaName)
                     res.onFailure { onNotify("No external gallery app available.") }
                 },
             )
@@ -1109,109 +1424,505 @@ fun ChatScreen(
 }
 
 @Composable
-private fun PhotoViewerDialog(
-    title: String,
-    mediaUri: String,
+private fun SwipeToReplyContainer(
+    isOutgoing: Boolean,
+    enabled: Boolean,
     accentColor: Color,
-    onDismiss: () -> Unit,
-    onDownload: () -> Unit,
-    onOpenExternal: () -> Unit,
+    onSwipeReply: () -> Unit,
+    content: @Composable () -> Unit,
 ) {
-    var scale by remember { mutableStateOf(1f) }
-    var offset by remember { mutableStateOf(Offset.Zero) }
+    if (!enabled) {
+        content()
+        return
+    }
+    val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val thresholdPx = remember(density) { with(density) { 62.dp.toPx() } }
+    val maxDragPx = remember(density) { with(density) { 88.dp.toPx() } }
+    val offsetX = remember { Animatable(0f) }
+    var triggered by remember { mutableStateOf(false) }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .pointerInput(isOutgoing) {
+                detectHorizontalDragGestures(
+                    onDragStart = { triggered = false },
+                    onDragEnd = {
+                        if (triggered) onSwipeReply()
+                        triggered = false
+                        scope.launch {
+                            offsetX.animateTo(0f, animationSpec = spring(stiffness = Spring.StiffnessMediumLow))
+                        }
+                    },
+                    onDragCancel = {
+                        triggered = false
+                        scope.launch { offsetX.animateTo(0f, animationSpec = spring()) }
+                    },
+                    onHorizontalDrag = { change, dragAmount ->
+                        val nextRaw = offsetX.value + dragAmount
+                        val clamped = if (isOutgoing) {
+                            nextRaw.coerceIn(-maxDragPx, 0f)
+                        } else {
+                            nextRaw.coerceIn(0f, maxDragPx)
+                        }
+                        if (clamped != offsetX.value) {
+                            change.consume()
+                            scope.launch { offsetX.snapTo(clamped) }
+                            if (!triggered && abs(clamped) >= thresholdPx) {
+                                triggered = true
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            }
+                        }
+                    },
+                )
+            },
+    ) {
+        val progress = (abs(offsetX.value) / thresholdPx).coerceIn(0f, 1f)
+        if (progress > 0.08f) {
+            Box(
+                modifier = Modifier
+                    .align(if (isOutgoing) Alignment.CenterEnd else Alignment.CenterStart)
+                    .padding(horizontal = 10.dp)
+                    .size(34.dp)
+                    .alpha(progress)
+                    .clip(CircleShape)
+                    .background(accentColor.copy(alpha = if (progress >= 1f) 0.28f else 0.14f))
+                    .border(0.7.dp, accentColor.copy(alpha = 0.6f), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.Reply,
+                    contentDescription = "Reply",
+                    tint = accentColor,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .offset { IntOffset(offsetX.value.roundToInt(), 0) },
+        ) {
+            content()
+        }
+    }
+}
+
+@Composable
+private fun ReplyQuoteSnippet(
+    senderName: String,
+    preview: String,
+    accentColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0x28000000))
+            .border(0.5.dp, Color(0x26FFFFFF), RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
             modifier = Modifier
-                .fillMaxSize()
-                .background(Color(0xF505070B))
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        onDoubleTap = {
-                            if (scale > 1.05f) {
-                                scale = 1f
-                                offset = Offset.Zero
-                            } else {
-                                scale = 2.5f
-                            }
-                        },
-                    )
-                },
-        ) {
-            AsyncImage(
-                model = mediaUri,
-                contentDescription = title,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(Unit) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            val newScale = (scale * zoom).coerceIn(1f, 4f)
-                            scale = newScale
-                            offset = if (newScale > 1f) {
-                                Offset(offset.x + pan.x, offset.y + pan.y)
-                            } else {
-                                Offset.Zero
-                            }
-                        }
-                    }
-                    .graphicsLayer(
-                        scaleX = scale,
-                        scaleY = scale,
-                        translationX = offset.x,
-                        translationY = offset.y,
-                    ),
+                .width(2.5.dp)
+                .height(26.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(accentColor),
+        )
+        Spacer(modifier = Modifier.width(7.dp))
+        Column {
+            Text(
+                text = senderName.ifBlank { "Message" },
+                style = MaterialTheme.typography.labelSmall,
+                color = accentColor,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
+            Text(
+                text = preview,
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
 
+@Composable
+private fun ReactionPillsRow(
+    reactions: Map<String, String>,
+    localNodeId: String,
+    accentColor: Color,
+    onToggleReaction: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (reactions.isEmpty()) return
+    val grouped = remember(reactions) {
+        reactions.values.groupingBy { it }.eachCount().entries.sortedByDescending { it.value }
+    }
+    val myReaction = reactions[localNodeId]
+    Row(
+        modifier = modifier.offset(y = (-6).dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        grouped.forEach { (emoji, count) ->
+            val mine = myReaction == emoji
             Row(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.TopCenter)
-                    .background(Color(0xB3070A10))
-                    .statusBarsPadding()
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(if (mine) accentColor.copy(alpha = 0.24f) else GlassSurface)
+                    .border(
+                        width = 0.8.dp,
+                        color = if (mine) accentColor else GlassHairline,
+                        shape = RoundedCornerShape(14.dp),
+                    )
+                    .clickable { onToggleReaction(emoji) }
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.testTag("photo_viewer_close"),
-                ) {
-                    Icon(Icons.Rounded.Close, contentDescription = "Close photo viewer", tint = TextPrimary)
-                }
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                IconButton(
-                    onClick = onOpenExternal,
-                    modifier = Modifier.testTag("photo_viewer_open_external"),
-                ) {
-                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Open photo", tint = TextPrimary)
-                }
-                IconButton(
-                    onClick = onDownload,
-                    modifier = Modifier.testTag("photo_viewer_download"),
-                ) {
-                    Icon(Icons.Rounded.Download, contentDescription = "Download photo", tint = accentColor)
+                Text(text = emoji, fontSize = 13.sp)
+                if (count > 1) {
+                    Text(
+                        text = count.toString(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 11.sp,
+                    )
                 }
             }
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MessageBubbleRow(
+private fun PhotoAlbumCard(
+    photos: List<MessageEntity>,
+    firstMeta: MessageMeta?,
+    messageMeta: Map<String, MessageMeta>,
+    transferProgress: Map<String, TransferProgress>,
+    palette: ChatThemePalette,
+    localNodeId: String,
+    onOpenPhotoAt: (Int) -> Unit,
+    onOpenGallery: () -> Unit,
+    onLongPressPhoto: (MessageEntity) -> Unit,
+    onTapReplyQuote: (String) -> Unit,
+    onToggleReaction: (messageId: String, emoji: String) -> Unit,
+) {
+    val isOut = photos.first().isOutgoing
+    val align = if (isOut) Alignment.End else Alignment.Start
+    val allDelivered = photos.all { it.deliveryState == DeliveryState.DELIVERED }
+    val anyQueued = photos.any { it.deliveryState == DeliveryState.QUEUED }
+    val activeTransfer = photos.firstNotNullOfOrNull { msg ->
+        transferProgress[msg.messageId]?.takeIf { it.percent < 100 }
+    }
+    val combinedReactions = remember(photos, messageMeta) {
+        val merged = linkedMapOf<String, String>()
+        photos.forEach { p -> messageMeta[p.messageId]?.reactions?.let { merged.putAll(it) } }
+        merged
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = align,
+    ) {
+        if (firstMeta?.hasReply == true) {
+            ReplyQuoteSnippet(
+                senderName = firstMeta.replyToSenderName,
+                preview = firstMeta.replyToPreview,
+                accentColor = palette.accent,
+                onClick = { if (firstMeta.replyToMessageId.isNotBlank()) onTapReplyQuote(firstMeta.replyToMessageId) },
+                modifier = Modifier
+                    .widthIn(max = 256.dp)
+                    .padding(bottom = 4.dp),
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .width(256.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(Color(0xFF0E131D))
+                .border(0.8.dp, if (isOut) palette.outgoingBorder else palette.incomingBorder, RoundedCornerShape(20.dp))
+                .padding(3.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            when (photos.size) {
+                2 -> {
+                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        photos.forEachIndexed { idx, photo ->
+                            AlbumPhotoTile(
+                                message = photo,
+                                progress = transferProgress[photo.messageId],
+                                palette = palette,
+                                overflowCount = 0,
+                                onClick = { onOpenPhotoAt(idx) },
+                                onLongClick = { onLongPressPhoto(photo) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(148.dp),
+                            )
+                        }
+                    }
+                }
+
+                3 -> {
+                    AlbumPhotoTile(
+                        message = photos[0],
+                        progress = transferProgress[photos[0].messageId],
+                        palette = palette,
+                        overflowCount = 0,
+                        onClick = { onOpenPhotoAt(0) },
+                        onLongClick = { onLongPressPhoto(photos[0]) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(142.dp),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        for (idx in 1..2) {
+                            AlbumPhotoTile(
+                                message = photos[idx],
+                                progress = transferProgress[photos[idx].messageId],
+                                palette = palette,
+                                overflowCount = 0,
+                                onClick = { onOpenPhotoAt(idx) },
+                                onLongClick = { onLongPressPhoto(photos[idx]) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(112.dp),
+                            )
+                        }
+                    }
+                }
+
+                else -> {
+                    // 4+ photos: first 3 large + 4th square showing '+N'
+                    val extraCount = (photos.size - 3).coerceAtLeast(1)
+                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        AlbumPhotoTile(
+                            message = photos[0],
+                            progress = transferProgress[photos[0].messageId],
+                            palette = palette,
+                            overflowCount = 0,
+                            onClick = { onOpenPhotoAt(0) },
+                            onLongClick = { onLongPressPhoto(photos[0]) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(126.dp),
+                        )
+                        AlbumPhotoTile(
+                            message = photos[1],
+                            progress = transferProgress[photos[1].messageId],
+                            palette = palette,
+                            overflowCount = 0,
+                            onClick = { onOpenPhotoAt(1) },
+                            onLongClick = { onLongPressPhoto(photos[1]) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(126.dp),
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        AlbumPhotoTile(
+                            message = photos[2],
+                            progress = transferProgress[photos[2].messageId],
+                            palette = palette,
+                            overflowCount = 0,
+                            onClick = { onOpenPhotoAt(2) },
+                            onLongClick = { onLongPressPhoto(photos[2]) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(126.dp),
+                        )
+                        AlbumPhotoTile(
+                            message = photos[3],
+                            progress = transferProgress[photos[3].messageId],
+                            palette = palette,
+                            overflowCount = extraCount,
+                            onClick = onOpenGallery,
+                            onLongClick = { onLongPressPhoto(photos[3]) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(126.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        if (combinedReactions.isNotEmpty()) {
+            ReactionPillsRow(
+                reactions = combinedReactions,
+                localNodeId = localNodeId,
+                accentColor = palette.accent,
+                onToggleReaction = { emoji -> onToggleReaction(photos.first().messageId, emoji) },
+                modifier = Modifier.padding(horizontal = 6.dp),
+            )
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+        ) {
+            Text(
+                text = "${photos.size} photos • ${MediaHelper.formatTime(photos.last().timestampMillis)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextTertiary,
+            )
+            if (isOut) {
+                when {
+                    activeTransfer != null -> {
+                        CircularProgressIndicator(
+                            progress = { (activeTransfer.percent / 100f).coerceIn(0.05f, 0.99f) },
+                            strokeWidth = 1.6.dp,
+                            trackColor = Color(0x33FFFFFF),
+                            color = palette.accent,
+                            modifier = Modifier.size(11.dp),
+                        )
+                        Text(
+                            text = "${activeTransfer.percent}%",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.accent,
+                            fontSize = 10.sp,
+                        )
+                    }
+
+                    anyQueued -> {
+                        CircularProgressIndicator(
+                            strokeWidth = 1.6.dp,
+                            color = TextSecondary,
+                            modifier = Modifier.size(10.dp),
+                        )
+                        Text(
+                            text = "Queued",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary,
+                            fontSize = 10.sp,
+                        )
+                    }
+
+                    allDelivered -> {
+                        Icon(
+                            imageVector = Icons.Rounded.DoneAll,
+                            contentDescription = "All delivered",
+                            tint = StatusReady,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun AlbumPhotoTile(
     message: MessageEntity,
     progress: TransferProgress?,
     palette: ChatThemePalette,
+    overflowCount: Int,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val hasMedia = !message.mediaUri.isNullOrBlank()
+    val isQueued = message.deliveryState == DeliveryState.QUEUED
+    val isSending = (progress != null && progress.percent < 100) || message.deliveryState == DeliveryState.SENDING
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFF141A26))
+            .combinedClickable(
+                enabled = hasMedia || overflowCount > 0,
+                onClick = onClick,
+                onLongClick = onLongClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (hasMedia) {
+            AsyncImage(
+                model = message.mediaUri,
+                contentDescription = message.mediaName ?: "Album photo",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Icon(Icons.Rounded.Image, contentDescription = null, tint = TextTertiary, modifier = Modifier.size(28.dp))
+        }
+
+        if (isSending) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x8806080E)),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator(
+                    progress = { ((progress?.percent ?: 2) / 100f).coerceIn(0.05f, 1f) },
+                    strokeWidth = 2.5.dp,
+                    trackColor = Color(0x44FFFFFF),
+                    color = palette.accent,
+                    modifier = Modifier.size(30.dp),
+                )
+            }
+        } else if (isQueued) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x7006080E)),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator(
+                    strokeWidth = 2.2.dp,
+                    color = Color.White,
+                    modifier = Modifier.size(24.dp),
+                )
+            }
+        }
+
+        if (overflowCount > 0) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x9E05070B)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "+$overflowCount",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun MessageBubbleRow(
+    message: MessageEntity,
+    meta: MessageMeta?,
+    progress: TransferProgress?,
+    palette: ChatThemePalette,
+    localNodeId: String,
     isPlayingVoice: Boolean,
+    onLongPress: () -> Unit,
+    onTapReplyQuote: (String) -> Unit,
+    onToggleReaction: (String) -> Unit,
     onOpenPhoto: () -> Unit,
     onDownloadPhoto: () -> Unit,
     onOpenFile: () -> Unit,
@@ -1241,9 +1952,11 @@ private fun MessageBubbleRow(
     val isOut = message.isOutgoing
     val align = if (isOut) Alignment.End else Alignment.Start
     val isMediaMessage = message.type == MessageType.IMAGE ||
+        message.type == MessageType.VIDEO ||
         message.type == MessageType.FILE ||
         message.type == MessageType.VOICE
-    val isTransferring = isMediaMessage && (
+    val isQueued = message.deliveryState == DeliveryState.QUEUED
+    val isTransferring = isMediaMessage && !isQueued && (
         (progress != null && progress.percent < 100) ||
             message.deliveryState == DeliveryState.SENDING
         )
@@ -1254,14 +1967,28 @@ private fun MessageBubbleRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = align,
     ) {
+        // Reply quote inside/above non-text bubbles
+        if (meta?.hasReply == true && message.type != MessageType.TEXT) {
+            ReplyQuoteSnippet(
+                senderName = meta.replyToSenderName,
+                preview = meta.replyToPreview,
+                accentColor = palette.accent,
+                onClick = { if (meta.replyToMessageId.isNotBlank()) onTapReplyQuote(meta.replyToMessageId) },
+                modifier = Modifier
+                    .widthIn(max = 260.dp)
+                    .padding(bottom = 4.dp),
+            )
+        }
+
         when {
             message.type == MessageType.TEXT && message.isJumboEmoji -> {
-                // Jumbo Emoji Rule: 1-5 emojis render large, frameless!
                 Text(
                     text = message.textContent,
                     fontSize = 46.sp,
                     lineHeight = 54.sp,
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                    modifier = Modifier
+                        .combinedClickable(onClick = {}, onLongClick = onLongPress)
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
                 )
             }
 
@@ -1273,7 +2000,10 @@ private fun MessageBubbleRow(
                         .clip(RoundedCornerShape(20.dp))
                         .background(Color(0xFF101520))
                         .border(0.8.dp, if (isOut) palette.outgoingBorder else palette.incomingBorder, RoundedCornerShape(20.dp))
-                        .clickable(enabled = hasLocalMedia && !isTransferring, onClick = onOpenPhoto)
+                        .combinedClickable(
+                            onClick = { if (hasLocalMedia && !isTransferring) onOpenPhoto() },
+                            onLongClick = onLongPress,
+                        )
                         .testTag("photo_bubble_${message.messageId}"),
                 ) {
                     if (hasLocalMedia) {
@@ -1333,6 +2063,29 @@ private fun MessageBubbleRow(
                                 )
                             }
                         }
+                    } else if (isQueued) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0x7006080E)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.8.dp,
+                                    color = Color.White,
+                                    modifier = Modifier.size(34.dp),
+                                )
+                                Text(
+                                    text = "Queued",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White,
+                                )
+                            }
+                        }
                     } else if (hasLocalMedia) {
                         Box(
                             modifier = Modifier
@@ -1363,6 +2116,104 @@ private fun MessageBubbleRow(
                 }
             }
 
+            message.type == MessageType.VIDEO -> {
+                GlassCard(
+                    shape = RoundedCornerShape(18.dp),
+                    borderColor = if (isOut) palette.outgoingBorder else palette.incomingBorder,
+                    fillTop = if (isOut) palette.outgoingBubble else palette.incomingBubble,
+                    fillBottom = if (isOut) palette.outgoingBubble.copy(alpha = 0.85f) else palette.incomingBubble,
+                    contentPadding = PaddingValues(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                    modifier = Modifier
+                        .widthIn(min = 216.dp, max = 278.dp)
+                        .combinedClickable(
+                            onClick = { if (hasLocalMedia && !isTransferring) onOpenFile() },
+                            onLongClick = onLongPress,
+                        )
+                        .testTag("video_bubble_${message.messageId}"),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(46.dp)
+                                .clip(RoundedCornerShape(13.dp))
+                                .background(palette.accent.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            when {
+                                isTransferring -> {
+                                    CircularProgressIndicator(
+                                        progress = { (transferPercent / 100f).coerceIn(0.03f, 1f) },
+                                        strokeWidth = 3.dp,
+                                        trackColor = Color(0x33FFFFFF),
+                                        color = palette.accent,
+                                        modifier = Modifier.size(34.dp),
+                                    )
+                                    Text(
+                                        text = "$transferPercent%",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextPrimary,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 9.sp,
+                                    )
+                                }
+
+                                isQueued -> {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 2.4.dp,
+                                        color = palette.accent,
+                                        modifier = Modifier.size(24.dp),
+                                    )
+                                }
+
+                                else -> {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PlayArrow,
+                                        contentDescription = "Play video",
+                                        tint = palette.accent,
+                                        modifier = Modifier.size(26.dp),
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = message.mediaName ?: "Video",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = when {
+                                    isTransferring -> "${if (isOut) "Sending" else "Receiving"} $transferPercent% • ${MediaHelper.formatBytes(message.mediaSizeBytes)}"
+                                    isQueued -> "Queued • ${MediaHelper.formatBytes(message.mediaSizeBytes)}"
+                                    hasLocalMedia -> "Video • ${MediaHelper.formatBytes(message.mediaSizeBytes)} • Tap to play"
+                                    else -> "Video • ${MediaHelper.formatBytes(message.mediaSizeBytes)}"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (hasLocalMedia && !isTransferring) {
+                            IconButton(
+                                onClick = onDownloadFile,
+                                modifier = Modifier.testTag("video_download_${message.messageId}"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Download,
+                                    contentDescription = "Save video to gallery",
+                                    tint = palette.accent,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             message.type == MessageType.FILE -> {
                 GlassCard(
                     shape = RoundedCornerShape(18.dp),
@@ -1370,9 +2221,12 @@ private fun MessageBubbleRow(
                     fillTop = if (isOut) palette.outgoingBubble else palette.incomingBubble,
                     fillBottom = if (isOut) palette.outgoingBubble.copy(alpha = 0.85f) else palette.incomingBubble,
                     contentPadding = PaddingValues(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
-                    onClick = if (hasLocalMedia && !isTransferring) onOpenFile else null,
                     modifier = Modifier
                         .widthIn(min = 210.dp, max = 278.dp)
+                        .combinedClickable(
+                            onClick = { if (hasLocalMedia && !isTransferring) onOpenFile() },
+                            onLongClick = onLongPress,
+                        )
                         .testTag("file_bubble_${message.messageId}"),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1383,28 +2237,40 @@ private fun MessageBubbleRow(
                                 .background(palette.accent.copy(alpha = 0.14f)),
                             contentAlignment = Alignment.Center,
                         ) {
-                            if (isTransferring) {
-                                CircularProgressIndicator(
-                                    progress = { (transferPercent / 100f).coerceIn(0.03f, 1f) },
-                                    strokeWidth = 3.dp,
-                                    trackColor = Color(0x33FFFFFF),
-                                    color = palette.accent,
-                                    modifier = Modifier.size(34.dp),
-                                )
-                                Text(
-                                    text = "$transferPercent%",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = TextPrimary,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 9.sp,
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.InsertDriveFile,
-                                    contentDescription = null,
-                                    tint = palette.accent,
-                                    modifier = Modifier.size(21.dp),
-                                )
+                            when {
+                                isTransferring -> {
+                                    CircularProgressIndicator(
+                                        progress = { (transferPercent / 100f).coerceIn(0.03f, 1f) },
+                                        strokeWidth = 3.dp,
+                                        trackColor = Color(0x33FFFFFF),
+                                        color = palette.accent,
+                                        modifier = Modifier.size(34.dp),
+                                    )
+                                    Text(
+                                        text = "$transferPercent%",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextPrimary,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 9.sp,
+                                    )
+                                }
+
+                                isQueued -> {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 2.4.dp,
+                                        color = palette.accent,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                }
+
+                                else -> {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.InsertDriveFile,
+                                        contentDescription = null,
+                                        tint = palette.accent,
+                                        modifier = Modifier.size(21.dp),
+                                    )
+                                }
                             }
                         }
                         Spacer(modifier = Modifier.width(10.dp))
@@ -1420,6 +2286,8 @@ private fun MessageBubbleRow(
                                 text = when {
                                     isTransferring ->
                                         "${if (isOut) "Sending" else "Receiving"} $transferPercent% • ${MediaHelper.formatBytes(message.mediaSizeBytes)}"
+                                    isQueued ->
+                                        "Queued • ${MediaHelper.formatBytes(message.mediaSizeBytes)}"
                                     message.deliveryState == DeliveryState.FAILED ->
                                         "Transfer failed • ${MediaHelper.formatBytes(message.mediaSizeBytes)}"
                                     hasLocalMedia ->
@@ -1457,8 +2325,12 @@ private fun MessageBubbleRow(
                     fillTop = if (isOut) palette.outgoingBubble else palette.incomingBubble,
                     fillBottom = if (isOut) palette.outgoingBubble.copy(alpha = 0.85f) else palette.incomingBubble,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                    onClick = if (hasLocalMedia && !isTransferring) onTogglePlayVoice else null,
-                    modifier = Modifier.widthIn(min = 180.dp, max = 240.dp),
+                    modifier = Modifier
+                        .widthIn(min = 180.dp, max = 240.dp)
+                        .combinedClickable(
+                            onClick = { if (hasLocalMedia && !isTransferring) onTogglePlayVoice() },
+                            onLongClick = onLongPress,
+                        ),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
@@ -1468,29 +2340,45 @@ private fun MessageBubbleRow(
                                 .background(palette.accent),
                             contentAlignment = Alignment.Center,
                         ) {
-                            if (isTransferring) {
-                                CircularProgressIndicator(
-                                    progress = { (transferPercent / 100f).coerceIn(0.05f, 1f) },
-                                    strokeWidth = 2.5.dp,
-                                    trackColor = Color(0x44000000),
-                                    color = ObsidianBg,
-                                    modifier = Modifier.size(26.dp),
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = if (isPlayingVoice) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    contentDescription = stringResource(
-                                        if (isPlayingVoice) R.string.cd_pause_audio else R.string.cd_play_audio,
-                                    ),
-                                    tint = ObsidianBg,
-                                    modifier = Modifier.size(18.dp),
-                                )
+                            when {
+                                isTransferring -> {
+                                    CircularProgressIndicator(
+                                        progress = { (transferPercent / 100f).coerceIn(0.05f, 1f) },
+                                        strokeWidth = 2.5.dp,
+                                        trackColor = Color(0x44000000),
+                                        color = ObsidianBg,
+                                        modifier = Modifier.size(26.dp),
+                                    )
+                                }
+
+                                isQueued -> {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 2.2.dp,
+                                        color = ObsidianBg,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+
+                                else -> {
+                                    Icon(
+                                        imageVector = if (isPlayingVoice) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                        contentDescription = stringResource(
+                                            if (isPlayingVoice) R.string.cd_pause_audio else R.string.cd_play_audio,
+                                        ),
+                                        tint = ObsidianBg,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                             }
                         }
                         Spacer(modifier = Modifier.width(10.dp))
                         Column {
                             Text(
-                                text = if (isTransferring) "${if (isOut) "Sending" else "Receiving"} $transferPercent%" else "Voice note",
+                                text = when {
+                                    isTransferring -> "${if (isOut) "Sending" else "Receiving"} $transferPercent%"
+                                    isQueued -> "Voice note • Queued"
+                                    else -> "Voice note"
+                                },
                                 style = MaterialTheme.typography.titleSmall,
                                 color = TextPrimary,
                             )
@@ -1519,7 +2407,7 @@ private fun MessageBubbleRow(
                     bottomStart = if (isOut) 20.dp else 6.dp,
                     bottomEnd = if (isOut) 6.dp else 20.dp,
                 )
-                Box(
+                Column(
                     modifier = Modifier
                         .widthIn(max = 285.dp)
                         .clip(bubbleShape)
@@ -1529,8 +2417,20 @@ private fun MessageBubbleRow(
                             color = if (isOut) palette.outgoingBorder else palette.incomingBorder,
                             shape = bubbleShape,
                         )
+                        .combinedClickable(onClick = {}, onLongClick = onLongPress)
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                 ) {
+                    if (meta?.hasReply == true) {
+                        ReplyQuoteSnippet(
+                            senderName = meta.replyToSenderName,
+                            preview = meta.replyToPreview,
+                            accentColor = palette.accent,
+                            onClick = { if (meta.replyToMessageId.isNotBlank()) onTapReplyQuote(meta.replyToMessageId) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 6.dp),
+                        )
+                    }
                     Text(
                         text = message.textContent,
                         style = MaterialTheme.typography.bodyLarge,
@@ -1540,7 +2440,18 @@ private fun MessageBubbleRow(
             }
         }
 
-        Spacer(modifier = Modifier.height(3.dp))
+        if (meta != null && meta.reactions.isNotEmpty()) {
+            ReactionPillsRow(
+                reactions = meta.reactions,
+                localNodeId = localNodeId,
+                accentColor = palette.accent,
+                onToggleReaction = onToggleReaction,
+                modifier = Modifier.padding(horizontal = 6.dp),
+            )
+        } else {
+            Spacer(modifier = Modifier.height(3.dp))
+        }
+
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1553,7 +2464,22 @@ private fun MessageBubbleRow(
             )
             if (isOut) {
                 when {
-                    // For photos/files/voice: NO delivery tick until 100% transferred & ACKed!
+                    // Offline queued outbox message: calm spinning indicator (NO tick, NO error)
+                    isQueued -> {
+                        CircularProgressIndicator(
+                            strokeWidth = 1.6.dp,
+                            color = TextSecondary,
+                            modifier = Modifier.size(10.dp),
+                        )
+                        Text(
+                            text = "Queued",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary,
+                            fontSize = 10.sp,
+                        )
+                    }
+
+                    // For photos/videos/files/voice: NO delivery tick until 100% transferred & ACKed!
                     isMediaMessage && (isTransferring || message.deliveryState == DeliveryState.SENT) -> {
                         CircularProgressIndicator(
                             progress = { (transferPercent / 100f).coerceIn(0.05f, 0.99f) },
@@ -1721,8 +2647,14 @@ private fun ChatLockConfigDialog(
 }
 
 @Composable
-private fun TypingIndicatorBubble(palette: ChatThemePalette) {
-    val transition = rememberInfiniteTransition(label = "typing_dots")
+private fun ActivityIndicatorBubble(palette: ChatThemePalette, isRecording: Boolean) {
+    val transition = rememberInfiniteTransition(label = "activity_dots")
+    val pulse by transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(520), RepeatMode.Reverse),
+        label = "pulse",
+    )
     val dot1 by transition.animateFloat(
         initialValue = 0.25f,
         targetValue = 1f,
@@ -1752,19 +2684,33 @@ private fun TypingIndicatorBubble(palette: ChatThemePalette) {
                 .clip(bubbleShape)
                 .background(palette.incomingBubble)
                 .border(0.75.dp, palette.incomingBorder, bubbleShape)
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            listOf(dot1, dot2, dot3).forEach { alpha ->
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(palette.accent.copy(alpha = alpha)),
+            if (isRecording) {
+                Icon(
+                    imageVector = Icons.Rounded.Mic,
+                    contentDescription = "Recording voice",
+                    tint = palette.accent.copy(alpha = pulse),
+                    modifier = Modifier.size(16.dp),
                 )
+                Text(
+                    text = "Recording voice…",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.accent,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            } else {
+                listOf(dot1, dot2, dot3).forEach { alpha ->
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(palette.accent.copy(alpha = alpha)),
+                    )
+                }
             }
         }
     }
 }
-

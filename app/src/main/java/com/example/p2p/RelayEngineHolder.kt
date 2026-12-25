@@ -3,6 +3,7 @@ package com.example.p2p
 import android.content.Context
 import com.example.crypto.E2eeCryptoManager
 import com.example.data.ConnectionRequestStore
+import com.example.data.MessageMetaStore
 import com.example.data.RelayRepository
 import com.example.data.db.AppDatabase
 import com.example.data.prefs.LocalProfileStore
@@ -22,7 +23,8 @@ data class TransferProgress(
 
 /**
  * Application-scoped holder ensuring the ViewModel and [RelayMeshService] share the exact same
- * live [WifiDirectRelayEngine], [MediaStreamEngine], [ConnectionRequestStore], and Room-backed [RelayRepository].
+ * live [WifiDirectRelayEngine], [MediaStreamEngine], [ConnectionRequestStore], [MessageMetaStore],
+ * and Room-backed [RelayRepository].
  */
 object RelayEngineHolder {
 
@@ -43,6 +45,9 @@ object RelayEngineHolder {
 
     @Volatile
     private var requestStoreInstance: ConnectionRequestStore? = null
+
+    @Volatile
+    private var messageMetaStoreInstance: MessageMetaStore? = null
 
     @Volatile
     var isAppInForeground: Boolean = false
@@ -81,6 +86,13 @@ object RelayEngineHolder {
         val appCtx = context.applicationContext
         return requestStoreInstance ?: synchronized(this) {
             requestStoreInstance ?: ConnectionRequestStore(appCtx).also { requestStoreInstance = it }
+        }
+    }
+
+    fun getMessageMetaStore(context: Context): MessageMetaStore {
+        val appCtx = context.applicationContext
+        return messageMetaStoreInstance ?: synchronized(this) {
+            messageMetaStoreInstance ?: MessageMetaStore(appCtx).also { messageMetaStoreInstance = it }
         }
     }
 

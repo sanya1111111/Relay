@@ -155,6 +155,8 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
     val remoteVideoFrame by viewModel.remoteVideoFrame.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val typingPeerIds by viewModel.typingPeerIds.collectAsStateWithLifecycle()
+    val peerActivities by viewModel.peerActivities.collectAsStateWithLifecycle()
+    val messageMeta by viewModel.messageMeta.collectAsStateWithLifecycle()
     val connectionRequests by viewModel.connectionRequests.collectAsStateWithLifecycle()
     val pendingRequestCount by viewModel.pendingRequestCount.collectAsStateWithLifecycle()
     val transferProgress by viewModel.transferProgress.collectAsStateWithLifecycle()
@@ -228,6 +230,10 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                 val peerConnecting = remember(chat, p2pState) { viewModel.isChatPeerConnecting(chat) }
                 val approvalStatus = remember(chat, connectionRequests) { viewModel.getChatApprovalStatus(chat) }
                 val peerTyping = chat.peerId in typingPeerIds
+                val peerActivity = peerActivities[chat.peerId]
+                val forwardTargets = remember(chats, chat.chatId) {
+                    chats.filter { it.chatId != chat.chatId }
+                }
                 ChatScreen(
                     chat = chat,
                     messages = openChatMessages,
@@ -235,6 +241,10 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                     isPeerConnected = peerConnected,
                     isPeerConnecting = peerConnecting,
                     isPeerTyping = peerTyping,
+                    peerActivity = peerActivity,
+                    messageMeta = messageMeta,
+                    chatsForForward = forwardTargets,
+                    localNodeId = loadedProfile.nodeId,
                     transferProgress = transferProgress,
                     approvalStatus = approvalStatus,
                     onAcceptRequest = { viewModel.acceptChatRequest(chat) },
@@ -248,15 +258,22 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                         )
                     },
                     onComposerTextChanged = { viewModel.onComposerTextChanged(it) },
+                    onRecordingChanged = { viewModel.setLocalRecording(it) },
                     onConnectPeer = { viewModel.connectToChatPeer(chat) },
                     onDisconnectPeer = { viewModel.disconnectPeer() },
                     onBack = { viewModel.closeChat() },
                     onVerifyPin = { pin -> viewModel.unlockChatWithPin(chat, pin) },
                     onBiometricUnlocked = { viewModel.unlockChatBiometric(chat.chatId) },
                     onSendText = { viewModel.sendText(it) },
+                    onSendTextWithReply = { txt, reply -> viewModel.sendText(txt, reply) },
                     onSendImage = { viewModel.sendPickedImage(it) },
                     onSendFile = { viewModel.sendPickedFile(it) },
+                    onSendMediaBatch = { uris, reply -> viewModel.sendPickedMediaBatch(uris, reply) },
+                    onSendFilesBatch = { uris, reply -> viewModel.sendPickedFilesBatch(uris, reply) },
                     onSendVoiceNote = { uri, name, dur -> viewModel.sendVoiceNote(uri, name, dur) },
+                    onSendVoiceNoteWithReply = { uri, name, dur, reply -> viewModel.sendVoiceNote(uri, name, dur, reply) },
+                    onToggleReaction = { msgId, emoji -> viewModel.toggleReaction(chat.chatId, msgId, emoji) },
+                    onForwardMessage = { targetChatId, msg -> viewModel.forwardMessage(targetChatId, msg) },
                     onStartCall = { isVideo -> viewModel.startCall(chat, isVideo) },
                     onSelectTheme = { themeId -> viewModel.setChatTheme(chat.chatId, themeId) },
                     onEnableLock = { pin, bio -> viewModel.enableChatLock(chat.chatId, pin, bio) },
@@ -314,6 +331,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                                         gate = gate,
                                         p2pState = p2pState,
                                         typingPeerIds = typingPeerIds,
+                                        peerActivities = peerActivities,
                                         localFingerprint = localFingerprint,
                                         viewModel = viewModel,
                                     )
@@ -379,6 +397,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                                         gate = gate,
                                         p2pState = p2pState,
                                         typingPeerIds = typingPeerIds,
+                                        peerActivities = peerActivities,
                                         localFingerprint = localFingerprint,
                                         viewModel = viewModel,
                                     )
@@ -413,6 +432,7 @@ private fun MainTabContent(
     gate: com.example.p2p.EnvironmentGateState,
     p2pState: com.example.p2p.P2pEngineState,
     typingPeerIds: Set<String>,
+    peerActivities: Map<String, String>,
     localFingerprint: String,
     viewModel: RelayViewModel,
 ) {
@@ -435,6 +455,7 @@ private fun MainTabContent(
                 onAddPeer = { viewModel.addAndConnectPeer(it) },
                 onOpenDiscover = { viewModel.selectTab(MainTab.REQUESTS) },
                 typingPeerIds = typingPeerIds,
+                peerActivities = peerActivities,
             )
 
             MainTab.REQUESTS -> RequestsScreen(

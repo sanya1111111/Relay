@@ -10,6 +10,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.crypto.E2eeCryptoManager
 import com.example.data.ConnectionRequestItem
 import com.example.data.ConnectionRequestStore
+import com.example.data.MessageMeta
+import com.example.data.MessageMetaStore
 import com.example.data.RelayRepository
 import com.example.data.RequestStatus
 import com.example.data.db.ChatThreadEntity
@@ -43,9 +45,11 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 enum class MainTab { CHATS, REQUESTS, SETTINGS }
@@ -78,6 +82,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     private val mediaEngine: MediaStreamEngine = RelayEngineHolder.getMediaEngine()
     private val repository: RelayRepository = RelayEngineHolder.getRepository(application)
     val requestStore: ConnectionRequestStore = RelayEngineHolder.getRequestStore(application)
+    private val metaStore: MessageMetaStore = RelayEngineHolder.getMessageMetaStore(application)
 
     val profile: StateFlow<LocalProfile?> = repository.profileFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
@@ -95,6 +100,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     val p2pState: StateFlow<P2pEngineState> = p2pEngine.state
     val remoteVideoFrame: StateFlow<Bitmap?> = mediaEngine.remoteVideoFrame
     val transferProgress: StateFlow<Map<String, TransferProgress>> = RelayEngineHolder.transferProgress
+    val messageMeta: StateFlow<Map<String, MessageMeta>> = metaStore.metaFlow
 
     private val _environmentGate = MutableStateFlow(EnvironmentMonitor.check(application))
     val environmentGate: StateFlow<EnvironmentGateState> = _environmentGate.asStateFlow()
@@ -119,6 +125,9 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _typingPeerIds = MutableStateFlow<Set<String>>(emptySet())
     val typingPeerIds: StateFlow<Set<String>> = _typingPeerIds.asStateFlow()
+
+    private val _peerActivities = MutableStateFlow<Map<String, String>>(emptyMap())
+    val peerActivities: StateFlow<Map<String, String>> = _peerActivities.asStateFlow()
 
     private val typingTimeoutJobs = mutableMapOf<String, Job>()
     private var localTypingActive = false
@@ -154,35 +163,55 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Listen for live peer typing status with 4s auto-clear safety timer
+        // Listen for live peer typing & voice recording status with safety timeout
         viewModelScope.launch {
-            p2pEngine.incomingTyping.collect { (senderId, isTyping) ->
+            p2pEngine.incomingActivity.collect { (senderId, isActive, activityType) ->
                 typingTimeoutJobs.remove(senderId)?.cancel()
-                if (isTyping) {
-                    _typingPeerIds.value = _typingPeerIds.value + senderId
+                if (isActive) {
+                    val normalized = if (activityType.equals("RECORDING", ignoreCase = true)) "RECORDING" else "TYPING"
+                    _peerActivities.value = _peerActivities.value + (senderId to normalized)
+                    if (normalized == "TYPING") {
+                        _typingPeerIds.value = _typingPeerIds.value + senderId
+                    } else {
+                        _typingPeerIds.value = _typingPeerIds.value - senderId
+                    }
+                    val timeoutMs = if (normalized == "RECORDING") 10_000L else 4_000L
                     typingTimeoutJobs[senderId] = viewModelScope.launch {
-                        delay(4_000L)
+                        delay(timeoutMs)
+                        _peerActivities.value = _peerActivities.value - senderId
                         _typingPeerIds.value = _typingPeerIds.value - senderId
                     }
                 } else {
+                    _peerActivities.value = _peerActivities.value - senderId
                     _typingPeerIds.value = _typingPeerIds.value - senderId
                 }
             }
         }
 
-        // Clear typing indicators immediately when a real message arrives or connection drops
+        // Clear typing/recording indicators immediately when a real message arrives or connection drops
         viewModelScope.launch {
             p2pEngine.incomingPackets.collect { packet ->
                 typingTimeoutJobs.remove(packet.senderId)?.cancel()
+                _peerActivities.value = _peerActivities.value - packet.senderId
                 _typingPeerIds.value = _typingPeerIds.value - packet.senderId
             }
         }
         viewModelScope.launch {
+            p2pEngine.incomingFileSignals.collect { packet ->
+                if (packet.kind == PacketKind.FILE_COMPLETE && packet.messageType == MessageType.VOICE) {
+                    typingTimeoutJobs.remove(packet.senderId)?.cancel()
+                    _peerActivities.value = _peerActivities.value - packet.senderId
+                    _typingPeerIds.value = _typingPeerIds.value - packet.senderId
+                }
+            }
+        }
+        viewModelScope.launch {
             p2pEngine.state.collect { st ->
-                if (!st.isConnected && _typingPeerIds.value.isNotEmpty()) {
+                if (!st.isConnected && (_typingPeerIds.value.isNotEmpty() || _peerActivities.value.isNotEmpty())) {
                     typingTimeoutJobs.values.forEach { it.cancel() }
                     typingTimeoutJobs.clear()
                     _typingPeerIds.value = emptySet()
+                    _peerActivities.value = emptyMap()
                 }
             }
         }
@@ -649,7 +678,13 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     private fun sendLocalTypingImmediate(isTyping: Boolean) {
         localTypingActive = isTyping
         lastTypingSentMillis = System.currentTimeMillis()
-        p2pEngine.sendTyping(isTyping)
+        p2pEngine.sendTyping(isTyping, "TYPING")
+    }
+
+    fun setLocalRecording(isRecording: Boolean) {
+        localTypingIdleJob?.cancel()
+        localTypingActive = false
+        p2pEngine.sendTyping(isRecording, "RECORDING")
     }
 
     fun unlockChatWithPin(chat: ChatThreadEntity, pin: String): Boolean {
@@ -697,79 +732,159 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         return false
     }
 
-    fun sendText(text: String) {
+    private fun buildReplyMeta(replyTo: MessageEntity?): Triple<String, String, String> {
+        if (replyTo == null) return Triple("", "", "")
+        val senderName = if (replyTo.isOutgoing) {
+            "You"
+        } else {
+            openChat.value?.peerName?.ifBlank { "Peer" } ?: "Peer"
+        }
+        val preview = when (replyTo.type) {
+            MessageType.IMAGE -> "Photo"
+            MessageType.VIDEO -> "Video"
+            MessageType.VOICE -> "Voice note"
+            MessageType.FILE -> replyTo.mediaName ?: "File"
+            else -> replyTo.textContent.take(90)
+        }
+        return Triple(replyTo.messageId, senderName, preview)
+    }
+
+    fun sendText(text: String, replyTo: MessageEntity? = null) {
         if (!requireChatApprovedOrToast()) return
         localTypingIdleJob?.cancel()
         if (localTypingActive) sendLocalTypingImmediate(false)
-        val chatId = _openChatId.value ?: return
+        val chat = openChat.value ?: return
+        val chatId = chat.chatId
         val p = profile.value ?: return
+        val (replyId, replySender, replyPreview) = buildReplyMeta(replyTo)
+        val connected = isChatPeerConnected(chat)
         viewModelScope.launch {
-            val sent = repository.sendTextMessage(
+            val ok = repository.sendTextMessage(
                 chatId = chatId,
                 text = text,
                 senderId = p.nodeId.ifBlank { "node-local" },
                 senderName = p.displayName.ifBlank { "OF Chat User" },
+                replyToMessageId = replyId,
+                replyToSenderName = replySender,
+                replyToPreview = replyPreview,
             )
-            if (!sent) {
-                _toastMessage.tryEmit("Not connected — tap Connect above to send.")
+            if (!connected && ok) {
+                _toastMessage.tryEmit("Queued — will send automatically when connected.")
+            } else if (!ok) {
+                _toastMessage.tryEmit("Queued — waiting for connection.")
             }
         }
     }
 
-    fun sendPickedImage(uri: Uri) {
+    fun sendPickedMediaBatch(uris: List<Uri>, replyTo: MessageEntity? = null) {
+        if (uris.isEmpty()) return
         if (!requireChatApprovedOrToast()) return
-        val chatId = _openChatId.value ?: return
+        val chat = openChat.value ?: return
+        val chatId = chat.chatId
         val p = profile.value ?: return
+        val (replyId, replySender, replyPreview) = buildReplyMeta(replyTo)
+        val connected = isChatPeerConnected(chat)
+
         viewModelScope.launch {
-            val copied = MediaHelper.copyUriToInternal(getApplication(), uri, "chat_images", "jpg")
-            if (copied == null) {
-                _toastMessage.tryEmit("Could not attach image.")
+            val copiedItems = withContext(Dispatchers.IO) {
+                uris.mapNotNull { uri ->
+                    val isVideo = MediaHelper.isVideoUri(getApplication(), uri)
+                    val copied = if (isVideo) {
+                        MediaHelper.copyUriToInternal(getApplication(), uri, "chat_videos", "mp4")
+                    } else {
+                        MediaHelper.copyUriToInternal(getApplication(), uri, "chat_images", "jpg")
+                    }
+                    copied?.let { Pair(if (isVideo) MessageType.VIDEO else MessageType.IMAGE, it) }
+                }
+            }
+            if (copiedItems.isEmpty()) {
+                _toastMessage.tryEmit("Could not attach selected media.")
                 return@launch
             }
-            val sent = repository.sendMediaMessage(
-                chatId = chatId,
-                senderId = p.nodeId.ifBlank { "node-local" },
-                senderName = p.displayName.ifBlank { "OF Chat User" },
-                type = MessageType.IMAGE,
-                label = copied.displayName,
-                uri = copied.internalUri,
-                displayName = copied.displayName,
-                sizeBytes = copied.sizeBytes,
-            )
-            if (!sent) _toastMessage.tryEmit("Not connected — tap Connect above to send.")
+
+            val imageCount = copiedItems.count { it.first == MessageType.IMAGE }
+            val albumId = if (imageCount >= 2) "alb_${UUID.randomUUID().toString().take(8)}" else ""
+            var imgIdx = 0
+
+            copiedItems.forEach { (type, copied) ->
+                val isAlbumImg = type == MessageType.IMAGE && albumId.isNotEmpty()
+                val curIdx = if (isAlbumImg) imgIdx++ else 0
+                repository.sendMediaMessage(
+                    chatId = chatId,
+                    senderId = p.nodeId.ifBlank { "node-local" },
+                    senderName = p.displayName.ifBlank { "OF Chat User" },
+                    type = type,
+                    label = copied.displayName,
+                    uri = copied.internalUri,
+                    displayName = copied.displayName,
+                    sizeBytes = copied.sizeBytes,
+                    replyToMessageId = if (curIdx == 0) replyId else "",
+                    replyToSenderName = if (curIdx == 0) replySender else "",
+                    replyToPreview = if (curIdx == 0) replyPreview else "",
+                    albumId = if (isAlbumImg) albumId else "",
+                    albumIndex = curIdx,
+                    albumTotal = if (isAlbumImg) imageCount else 0,
+                )
+            }
+            if (!connected) {
+                _toastMessage.tryEmit("Queued ${copiedItems.size} item(s) — will send when connected.")
+            }
         }
     }
 
-    fun sendPickedFile(uri: Uri) {
+    fun sendPickedFilesBatch(uris: List<Uri>, replyTo: MessageEntity? = null) {
+        if (uris.isEmpty()) return
         if (!requireChatApprovedOrToast()) return
-        val chatId = _openChatId.value ?: return
+        val chat = openChat.value ?: return
+        val chatId = chat.chatId
         val p = profile.value ?: return
+        val (replyId, replySender, replyPreview) = buildReplyMeta(replyTo)
+        val connected = isChatPeerConnected(chat)
+
         viewModelScope.launch {
-            val copied = MediaHelper.copyUriToInternal(getApplication(), uri, "chat_files", "bin")
-            if (copied == null) {
-                _toastMessage.tryEmit("Could not attach file.")
+            val copiedList = withContext(Dispatchers.IO) {
+                uris.mapNotNull { uri ->
+                    MediaHelper.copyUriToInternal(getApplication(), uri, "chat_files", "bin")
+                }
+            }
+            if (copiedList.isEmpty()) {
+                _toastMessage.tryEmit("Could not attach selected file(s).")
                 return@launch
             }
-            val sent = repository.sendMediaMessage(
-                chatId = chatId,
-                senderId = p.nodeId.ifBlank { "node-local" },
-                senderName = p.displayName.ifBlank { "OF Chat User" },
-                type = MessageType.FILE,
-                label = copied.displayName,
-                uri = copied.internalUri,
-                displayName = copied.displayName,
-                sizeBytes = copied.sizeBytes,
-            )
-            if (!sent) _toastMessage.tryEmit("Not connected — tap Connect above to send.")
+            copiedList.forEachIndexed { idx, copied ->
+                repository.sendMediaMessage(
+                    chatId = chatId,
+                    senderId = p.nodeId.ifBlank { "node-local" },
+                    senderName = p.displayName.ifBlank { "OF Chat User" },
+                    type = MessageType.FILE,
+                    label = copied.displayName,
+                    uri = copied.internalUri,
+                    displayName = copied.displayName,
+                    sizeBytes = copied.sizeBytes,
+                    replyToMessageId = if (idx == 0) replyId else "",
+                    replyToSenderName = if (idx == 0) replySender else "",
+                    replyToPreview = if (idx == 0) replyPreview else "",
+                )
+            }
+            if (!connected) {
+                _toastMessage.tryEmit("Queued ${copiedList.size} file(s) — will send when connected.")
+            }
         }
     }
 
-    fun sendVoiceNote(uri: String, displayName: String, durationSec: Int) {
+    fun sendPickedImage(uri: Uri) = sendPickedMediaBatch(listOf(uri))
+
+    fun sendPickedFile(uri: Uri) = sendPickedFilesBatch(listOf(uri))
+
+    fun sendVoiceNote(uri: String, displayName: String, durationSec: Int, replyTo: MessageEntity? = null) {
         if (!requireChatApprovedOrToast()) return
-        val chatId = _openChatId.value ?: return
+        val chat = openChat.value ?: return
+        val chatId = chat.chatId
         val p = profile.value ?: return
+        val (replyId, replySender, replyPreview) = buildReplyMeta(replyTo)
+        val connected = isChatPeerConnected(chat)
         viewModelScope.launch {
-            val sent = repository.sendMediaMessage(
+            repository.sendMediaMessage(
                 chatId = chatId,
                 senderId = p.nodeId.ifBlank { "node-local" },
                 senderName = p.displayName.ifBlank { "OF Chat User" },
@@ -779,8 +894,66 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 displayName = displayName,
                 sizeBytes = 0L,
                 audioDurationSec = durationSec,
+                replyToMessageId = replyId,
+                replyToSenderName = replySender,
+                replyToPreview = replyPreview,
             )
-            if (!sent) _toastMessage.tryEmit("Not connected — tap Connect above to send.")
+            if (!connected) {
+                _toastMessage.tryEmit("Voice note queued — will send when connected.")
+            }
+        }
+    }
+
+    fun toggleReaction(chatId: String, messageId: String, emoji: String) {
+        val p = profile.value ?: return
+        val localId = p.nodeId.ifBlank { "node-local" }
+        val existing = metaStore.getMeta(messageId)?.reactions?.get(localId).orEmpty()
+        val nextEmoji = if (existing == emoji) "" else emoji
+        viewModelScope.launch {
+            repository.sendReaction(chatId = chatId, messageId = messageId, emoji = nextEmoji, senderId = localId)
+        }
+    }
+
+    fun forwardMessage(targetChatId: String, message: MessageEntity) {
+        val targetChat = chats.value.firstOrNull { it.chatId == targetChatId } ?: return
+        if (!isChatApproved(targetChat)) {
+            _toastMessage.tryEmit("Accept connection with ${targetChat.peerName} first.")
+            return
+        }
+        val p = profile.value ?: return
+        val localId = p.nodeId.ifBlank { "node-local" }
+        val localName = p.displayName.ifBlank { "OF Chat User" }
+        val connected = isChatPeerConnected(targetChat)
+        viewModelScope.launch {
+            when (message.type) {
+                MessageType.TEXT -> {
+                    repository.sendTextMessage(
+                        chatId = targetChatId,
+                        text = message.textContent,
+                        senderId = localId,
+                        senderName = localName,
+                    )
+                }
+
+                MessageType.IMAGE, MessageType.VIDEO, MessageType.FILE, MessageType.VOICE -> {
+                    val uri = message.mediaUri ?: return@launch
+                    repository.sendMediaMessage(
+                        chatId = targetChatId,
+                        senderId = localId,
+                        senderName = localName,
+                        type = message.type,
+                        label = message.textContent,
+                        uri = uri,
+                        displayName = message.mediaName ?: "attachment",
+                        sizeBytes = message.mediaSizeBytes,
+                        audioDurationSec = message.audioDurationSec,
+                    )
+                }
+            }
+            _toastMessage.tryEmit(
+                if (connected) "Forwarded to ${targetChat.peerName}."
+                else "Queued forward to ${targetChat.peerName}.",
+            )
         }
     }
 

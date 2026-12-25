@@ -130,6 +130,12 @@ class WifiDirectRelayEngine(private val context: Context) {
     private val _incomingTyping = MutableSharedFlow<Pair<String, Boolean>>(extraBufferCapacity = 16)
     val incomingTyping: SharedFlow<Pair<String, Boolean>> = _incomingTyping.asSharedFlow()
 
+    private val _incomingActivity = MutableSharedFlow<Triple<String, Boolean, String>>(extraBufferCapacity = 16)
+    val incomingActivity: SharedFlow<Triple<String, Boolean, String>> = _incomingActivity.asSharedFlow()
+
+    private val _incomingReactions = MutableSharedFlow<RelayPacket>(extraBufferCapacity = 32)
+    val incomingReactions: SharedFlow<RelayPacket> = _incomingReactions.asSharedFlow()
+
     private val seenPackets: MutableSet<String> = Collections.newSetFromMap(
         object : LinkedHashMap<String, Boolean>(256, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean =
@@ -340,24 +346,46 @@ class WifiDirectRelayEngine(private val context: Context) {
         return transmitPacket(ack)
     }
 
-    fun sendTyping(isTyping: Boolean) {
+    fun sendTyping(isTyping: Boolean, activityType: String = "TYPING") {
         val session = activeSession ?: return
         if (session.closed || !_state.value.isConnected) return
         scope.launch {
             session.writePacket(
                 RelayPacket(
-                    packetId = "typ_${UUID.randomUUID().toString().take(6)}",
+                    packetId = "act_${UUID.randomUUID().toString().take(6)}",
                     kind = PacketKind.TYPING,
                     senderId = localNodeId,
                     senderName = localDisplayName,
                     senderPublicKeyBase64 = localPublicKeyBase64,
                     recipientId = "DIRECT",
                     isTyping = isTyping,
+                    activityType = activityType,
                     hopCount = 1,
                     ttl = 1,
                 ),
             )
         }
+    }
+
+    suspend fun sendReaction(
+        targetMessageId: String,
+        emoji: String,
+        recipientPeerId: String = "DIRECT",
+    ): Boolean {
+        val packet = RelayPacket(
+            packetId = "rxn_${UUID.randomUUID().toString().take(8)}",
+            kind = PacketKind.REACT,
+            senderId = localNodeId,
+            senderName = localDisplayName,
+            senderPublicKeyBase64 = localPublicKeyBase64,
+            senderDeviceAddress = localDeviceAddress,
+            recipientId = recipientPeerId,
+            targetMessageId = targetMessageId,
+            reactionEmoji = emoji,
+            hopCount = 1,
+            ttl = 1,
+        )
+        return transmitPacket(packet)
     }
 
     fun updateIdentity(displayName: String, publicKeyBase64: String) {
@@ -1141,7 +1169,14 @@ class WifiDirectRelayEngine(private val context: Context) {
             }
 
             PacketKind.TYPING -> {
+                val act = packet.activityType.ifBlank { "TYPING" }
+                _incomingActivity.tryEmit(Triple(packet.senderId, packet.isTyping, act))
                 _incomingTyping.tryEmit(Pair(packet.senderId, packet.isTyping))
+                return
+            }
+
+            PacketKind.REACT -> {
+                _incomingReactions.tryEmit(packet)
                 return
             }
 
@@ -1201,6 +1236,7 @@ class WifiDirectRelayEngine(private val context: Context) {
             packet.kind != PacketKind.PING &&
             packet.kind != PacketKind.PONG &&
             packet.kind != PacketKind.TYPING &&
+            packet.kind != PacketKind.REACT &&
             packet.kind != PacketKind.FILE_CHUNK
         ) {
             synchronized(seenPackets) { seenPackets.add(packet.packetId) }

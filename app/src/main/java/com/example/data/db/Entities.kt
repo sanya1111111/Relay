@@ -8,6 +8,7 @@ import androidx.room.PrimaryKey
 object MessageType {
     const val TEXT = "TEXT"
     const val IMAGE = "IMAGE"
+    const val VIDEO = "VIDEO"
     const val FILE = "FILE"
     const val VOICE = "VOICE"
     const val CALL_AUDIO = "CALL_AUDIO"
@@ -16,6 +17,7 @@ object MessageType {
 }
 
 object DeliveryState {
+    const val QUEUED = "QUEUED"
     const val SENDING = "SENDING"
     const val SENT = "SENT"
     const val RELAYED = "RELAYED"

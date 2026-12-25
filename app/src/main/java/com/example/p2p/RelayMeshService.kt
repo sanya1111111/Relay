@@ -177,6 +177,7 @@ class RelayMeshService : Service() {
                     peerPubKey = senderKey,
                     preferIncomingDisplayName = true,
                 )
+                serviceScope.launch { repository.flushPendingOutboxForPeer(senderId, senderAddr) }
                 val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                     putExtra(EXTRA_OPEN_CHAT_ID, chatId)
@@ -243,6 +244,18 @@ class RelayMeshService : Service() {
         }
 
         serviceScope.launch {
+            engine.incomingReactions.collect { packet ->
+                if (!requestStore.isAccepted(packet.senderId, packet.senderDeviceAddress)) {
+                    return@collect
+                }
+                val info = repository.handleIncomingReaction(packet)
+                if (info != null && !RelayEngineHolder.isAppInForeground) {
+                    showIncomingMessageNotification(info.chatId, info.senderName, info.previewText)
+                }
+            }
+        }
+
+        serviceScope.launch {
             engine.peerHandshakes.collect { handshake ->
                 requestStore.migratePeerKey(
                     nodeId = handshake.nodeId,
@@ -254,6 +267,9 @@ class RelayMeshService : Service() {
                 val initiatedByUs = engine.consumeConnectInitiatedByUs()
                 if (alreadyAccepted) {
                     val chatId = repository.handlePeerHandshake(handshake)
+                    serviceScope.launch {
+                        repository.flushPendingOutboxForPeer(handshake.nodeId, handshake.deviceAddress)
+                    }
                     if (!RelayEngineHolder.isAppInForeground && handshake.nodeId != lastNotifiedConnectedNodeId) {
                         lastNotifiedConnectedNodeId = handshake.nodeId
                         showConnectedNotification(chatId, handshake.displayName.ifBlank { "OF Chat Peer" })
@@ -306,6 +322,9 @@ class RelayMeshService : Service() {
                             peerPubKey = signal.senderPublicKeyBase64,
                             preferIncomingDisplayName = true,
                         )
+                        serviceScope.launch {
+                            repository.flushPendingOutboxForPeer(signal.senderId, signal.senderDeviceAddress)
+                        }
                         if (!RelayEngineHolder.isAppInForeground) {
                             showRequestDecisionNotification(
                                 chatId = chatId,

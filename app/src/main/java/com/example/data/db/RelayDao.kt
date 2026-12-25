@@ -70,6 +70,12 @@ interface RelayDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMessages(messages: List<MessageEntity>)
 
+    @Query("SELECT * FROM messages WHERE messageId = :messageId LIMIT 1")
+    suspend fun getMessageById(messageId: String): MessageEntity?
+
+    @Query("SELECT * FROM messages WHERE chatId = :chatId AND isOutgoing = 1 AND (deliveryState = 'QUEUED' OR deliveryState = 'SENDING') ORDER BY timestampMillis ASC")
+    suspend fun getPendingOutgoingMessages(chatId: String): List<MessageEntity>
+
     @Query("UPDATE messages SET deliveryState = :state WHERE messageId = :messageId")
     suspend fun updateMessageState(messageId: String, state: String)
 

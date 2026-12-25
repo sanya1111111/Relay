@@ -95,6 +95,7 @@ fun ChatsListScreen(
     onAddPeer: (DiscoveredPeer) -> Unit,
     onOpenDiscover: () -> Unit,
     typingPeerIds: Set<String> = emptySet(),
+    peerActivities: Map<String, String> = emptyMap(),
     connectionRequests: List<ConnectionRequestItem> = emptyList(),
     modifier: Modifier = Modifier,
 ) {
@@ -415,11 +416,13 @@ fun ChatsListScreen(
                 val connected = isChatConnected(chat, p2pState)
                 val connecting = !connected && isChatConnecting(chat, p2pState)
                 val approval = findApprovalStatus(chat, connectionRequests)
+                val activity = if (connected) peerActivities[chat.peerId] else null
                 ChatThreadCard(
                     chat = chat,
                     isConnected = connected,
                     isConnecting = connecting,
                     isTyping = connected && chat.peerId in typingPeerIds,
+                    peerActivity = activity,
                     approvalStatus = approval,
                     onClick = { onOpenChat(chat.chatId) },
                 )
@@ -495,6 +498,7 @@ private fun ChatThreadCard(
     isConnected: Boolean,
     isConnecting: Boolean,
     isTyping: Boolean,
+    peerActivity: String?,
     approvalStatus: RequestStatus?,
     onClick: () -> Unit,
 ) {
@@ -560,15 +564,19 @@ private fun ChatThreadCard(
                         )
                         Spacer(modifier = Modifier.width(5.dp))
                     }
+                    val isRecordingVoice = peerActivity == "RECORDING"
+                    val isTypingNow = peerActivity == "TYPING" || (peerActivity == null && isTyping)
+                    val isActive = isRecordingVoice || isTypingNow
                     Text(
                         text = when {
-                            isTyping -> "Typing…"
+                            isRecordingVoice -> "Recording voice…"
+                            isTypingNow -> "Typing…"
                             chat.lockEnabled -> "Locked conversation"
                             else -> chat.lastMessagePreview
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (isTyping) palette.accent else TextSecondary,
-                        fontWeight = if (isTyping) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (isActive) palette.accent else TextSecondary,
+                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
