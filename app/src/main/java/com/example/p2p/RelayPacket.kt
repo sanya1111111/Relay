@@ -5,6 +5,8 @@ import org.json.JSONObject
 
 object PacketKind {
     const val HELLO = "HELLO"
+    const val PING = "PING"
+    const val PONG = "PONG"
     const val CHAT = "CHAT"
     const val ACK = "ACK"
     const val CALL_INVITE = "CALL_INVITE"

@@ -73,26 +73,36 @@ class MediaStreamEngine {
     }
 
     @SuppressLint("MissingPermission")
-    fun startCallMedia(peerHost: String, enableVideo: Boolean) {
+    fun startCallMedia(peerHost: String, enableVideo: Boolean, localBindIp: String? = null) {
         stopAll()
         remoteHost = peerHost
         val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope = newScope
 
         startAudioRx(newScope)
-        startAudioTx(newScope, peerHost)
+        startAudioTx(newScope, peerHost, localBindIp)
         if (enableVideo) {
             startVideoRx(newScope)
             runCatching {
-                videoSendSocket = DatagramSocket().apply {
+                videoSendSocket = createBoundDatagramSocket(localBindIp).apply {
                     sendBufferSize = 64 * 1024
                 }
             }
         }
     }
 
+    private fun createBoundDatagramSocket(localBindIp: String?): DatagramSocket {
+        if (!localBindIp.isNullOrBlank()) {
+            val bound = runCatching {
+                DatagramSocket(InetSocketAddress(localBindIp, 0))
+            }.getOrNull()
+            if (bound != null) return bound
+        }
+        return DatagramSocket()
+    }
+
     @SuppressLint("MissingPermission")
-    private fun startAudioTx(cs: CoroutineScope, peerHost: String) {
+    private fun startAudioTx(cs: CoroutineScope, peerHost: String, localBindIp: String?) {
         cs.launch {
             runCatching {
                 val sampleRate = 16_000
@@ -110,7 +120,7 @@ class MediaStreamEngine {
                     minBuf * 2,
                 )
                 audioRecord = rec
-                val sock = DatagramSocket()
+                val sock = createBoundDatagramSocket(localBindIp)
                 audioSendSocket = sock
                 val targetAddr = InetAddress.getByName(peerHost)
 

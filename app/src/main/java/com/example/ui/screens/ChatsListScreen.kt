@@ -72,6 +72,7 @@ import com.example.ui.theme.AccentIce
 import com.example.ui.theme.ChatThemes
 import com.example.ui.theme.GlassHairline
 import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.StatusDanger
 import com.example.ui.theme.StatusReady
 import com.example.ui.theme.StatusWarning
 import com.example.ui.theme.TextPrimary
@@ -229,7 +230,11 @@ fun ChatsListScreen(
         } else {
             // Live scanning / connected status pill once environment gate passes!
             item(key = "live_status_pill") {
-                val activeColor = if (p2pState.isConnected) StatusReady else AccentIce
+                val activeColor = when {
+                    p2pState.isConnected -> StatusReady
+                    p2pState.isConnecting -> StatusWarning
+                    else -> AccentIce
+                }
                 GlassCard(
                     shape = RoundedCornerShape(18.dp),
                     borderColor = activeColor.copy(alpha = 0.30f),
@@ -248,16 +253,19 @@ fun ChatsListScreen(
                         } else {
                             CircularProgressIndicator(
                                 strokeWidth = 2.dp,
-                                color = AccentIce,
+                                color = activeColor,
                                 modifier = Modifier.size(16.dp),
                             )
                         }
                         Spacer(modifier = Modifier.width(10.dp))
                         Text(
-                            text = if (p2pState.isConnected) {
-                                "Connected • ${p2pState.connectedPeerName ?: p2pState.connectedPeerSummary ?: "Direct P2P"}"
-                            } else {
-                                "Scanning nearby phones in background…"
+                            text = when {
+                                p2pState.isConnected ->
+                                    "Connected • ${p2pState.connectedPeerName ?: p2pState.connectedPeerSummary ?: "Direct P2P"}"
+                                p2pState.isConnecting ->
+                                    p2pState.statusMessage
+                                else ->
+                                    "Scanning nearby phones in background…"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = TextPrimary,
@@ -266,7 +274,7 @@ fun ChatsListScreen(
                             modifier = Modifier.weight(1f),
                         )
                         Text(
-                            text = "Radar",
+                            text = "Discover",
                             style = MaterialTheme.typography.labelMedium,
                             color = activeColor,
                             fontWeight = FontWeight.SemiBold,
@@ -401,9 +409,11 @@ fun ChatsListScreen(
         } else {
             items(items = filteredChats, key = { it.chatId }) { chat ->
                 val connected = isChatConnected(chat, p2pState)
+                val connecting = !connected && isChatConnecting(chat, p2pState)
                 ChatThreadCard(
                     chat = chat,
                     isConnected = connected,
+                    isConnecting = connecting,
                     onClick = { onOpenChat(chat.chatId) },
                 )
             }
@@ -449,10 +459,20 @@ private fun isChatConnected(chat: ChatThreadEntity, p2pState: P2pEngineState): B
     return chatAddr != null && connAddr != null && chatAddr.equals(connAddr, ignoreCase = true)
 }
 
+private fun isChatConnecting(chat: ChatThreadEntity, p2pState: P2pEngineState): Boolean {
+    if (p2pState.isConnected) return false
+    if (!p2pState.isConnecting && !p2pState.groupFormed) return false
+    if (chat.peerId.isNotBlank() && p2pState.connectedPeerNodeId == chat.peerId) return true
+    val chatAddr = chat.deviceAddress.takeIf { it.isNotBlank() && it != RelayRepository.PLACEHOLDER_MAC }
+    val connAddr = p2pState.connectedDeviceAddress?.takeIf { it.isNotBlank() && it != RelayRepository.PLACEHOLDER_MAC }
+    return chatAddr != null && connAddr != null && chatAddr.equals(connAddr, ignoreCase = true)
+}
+
 @Composable
 private fun ChatThreadCard(
     chat: ChatThreadEntity,
     isConnected: Boolean,
+    isConnecting: Boolean,
     onClick: () -> Unit,
 ) {
     val palette = ChatThemes.byId(chat.themeId)
@@ -547,8 +567,16 @@ private fun ChatThreadCard(
                 Spacer(modifier = Modifier.height(6.dp))
 
                 StatusPill(
-                    label = if (isConnected) "CONNECTED • DIRECT" else "OFFLINE • TAP TO CONNECT",
-                    tint = if (isConnected) StatusReady else TextSecondary,
+                    label = when {
+                        isConnected -> "CONNECTED • DIRECT"
+                        isConnecting -> "CONNECTING…"
+                        else -> "DISCONNECTED • RECONNECT"
+                    },
+                    tint = when {
+                        isConnected -> StatusReady
+                        isConnecting -> StatusWarning
+                        else -> StatusDanger
+                    },
                     icon = Icons.Rounded.Shield,
                 )
             }

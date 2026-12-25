@@ -55,6 +55,7 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Videocam
@@ -63,6 +64,7 @@ import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -133,7 +135,9 @@ fun ChatScreen(
     messages: List<MessageEntity>,
     isUnlocked: Boolean,
     isPeerConnected: Boolean,
+    isPeerConnecting: Boolean,
     onConnectPeer: () -> Unit,
+    onDisconnectPeer: () -> Unit,
     onBack: () -> Unit,
     onVerifyPin: (String) -> Boolean,
     onBiometricUnlocked: () -> Unit,
@@ -294,15 +298,19 @@ fun ChatScreen(
                             )
                         }
                     }
-                    val subtitle = if (isPeerConnected) {
-                        "Connected • Direct Wi-Fi P2P • E2EE"
-                    } else {
-                        "Offline • Tap Connect to pair"
+                    val subtitle = when {
+                        isPeerConnected -> "Connected • Direct Wi-Fi P2P • E2EE"
+                        isPeerConnecting -> "Connecting…"
+                        else -> "Disconnected"
                     }
                     Text(
                         text = subtitle,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (isPeerConnected) StatusReady else StatusWarning,
+                        color = when {
+                            isPeerConnected -> StatusReady
+                            isPeerConnecting -> StatusWarning
+                            else -> StatusDanger
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -384,6 +392,25 @@ fun ChatScreen(
                             },
                         )
                         DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (isPeerConnected || isPeerConnecting) "Disconnect" else "Reconnect",
+                                    color = if (isPeerConnected || isPeerConnecting) StatusWarning else StatusReady,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    if (isPeerConnected || isPeerConnecting) Icons.Rounded.LinkOff else Icons.Rounded.Wifi,
+                                    null,
+                                    tint = if (isPeerConnected || isPeerConnecting) StatusWarning else StatusReady,
+                                )
+                            },
+                            onClick = {
+                                showMenu = false
+                                if (isPeerConnected || isPeerConnecting) onDisconnectPeer() else onConnectPeer()
+                            },
+                        )
+                        DropdownMenuItem(
                             text = { Text("Delete Chat", color = StatusDanger) },
                             leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = StatusDanger) },
                             onClick = {
@@ -395,48 +422,104 @@ fun ChatScreen(
                 }
             }
 
-            // In-chat Connect banner when peer is not currently connected
+            // In-chat Connection banner: Connected shows compact manual Disconnect bar? No, keep it in menu or compact chip;
+            // Disconnected / Connecting shows prominent action banner with Reconnect / Disconnect!
             AnimatedVisibility(visible = !isPeerConnected) {
+                val bannerTint = if (isPeerConnecting) StatusWarning else StatusDanger
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(StatusWarning.copy(alpha = 0.14f))
-                        .border(0.5.dp, StatusWarning.copy(alpha = 0.35f))
+                        .background(bannerTint.copy(alpha = 0.14f))
+                        .border(0.5.dp, bannerTint.copy(alpha = 0.35f))
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.WifiOff,
-                        contentDescription = null,
-                        tint = StatusWarning,
-                        modifier = Modifier.size(18.dp),
-                    )
+                    if (isPeerConnecting) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            color = StatusWarning,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.WifiOff,
+                            contentDescription = null,
+                            tint = StatusDanger,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                     Spacer(modifier = Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Not connected",
+                            text = if (isPeerConnecting) "Connecting…" else "Disconnected",
                             style = MaterialTheme.typography.titleSmall,
                             color = TextPrimary,
                         )
                         Text(
-                            text = "কানেক্ট করতে পাশে চাপুন",
+                            text = if (isPeerConnecting) {
+                                "কানেক্ট হচ্ছে…"
+                            } else {
+                                "ডিসকানেক্টেড • রিকানেক্ট করতে চাপুন"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = TextSecondary,
                         )
                     }
                     Spacer(modifier = Modifier.width(8.dp))
-                    Button(
-                        onClick = onConnectPeer,
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = StatusReady,
-                            contentColor = ObsidianBg,
-                        ),
-                        modifier = Modifier.testTag("chat_connect_peer_button"),
+                    if (isPeerConnecting) {
+                        TextButton(
+                            onClick = onDisconnectPeer,
+                            modifier = Modifier.testTag("chat_disconnect_peer_button"),
+                        ) {
+                            Text("Cancel", color = StatusWarning, fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        Button(
+                            onClick = onConnectPeer,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = StatusReady,
+                                contentColor = ObsidianBg,
+                            ),
+                            modifier = Modifier.testTag("chat_connect_peer_button"),
+                        ) {
+                            Icon(Icons.Rounded.Wifi, null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Reconnect", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = isPeerConnected) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(StatusReady.copy(alpha = 0.08f))
+                        .border(0.5.dp, StatusReady.copy(alpha = 0.22f))
+                        .padding(horizontal = 14.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Wifi,
+                        contentDescription = null,
+                        tint = StatusReady,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Connected directly",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StatusReady,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = onDisconnectPeer,
+                        modifier = Modifier.testTag("chat_manual_disconnect_button"),
                     ) {
-                        Icon(Icons.Rounded.Wifi, null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Connect", fontWeight = FontWeight.SemiBold)
+                        Icon(Icons.Rounded.LinkOff, null, tint = StatusWarning, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Disconnect", color = StatusWarning, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }

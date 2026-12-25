@@ -171,7 +171,11 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                         )
                         val host = p2pEngine.resolvePeerHost(packet.senderId)
                         if (!host.isNullOrBlank()) {
-                            mediaEngine.startCallMedia(host, enableVideo = packet.isVideoCall)
+                            mediaEngine.startCallMedia(
+                                peerHost = host,
+                                enableVideo = packet.isVideoCall,
+                                localBindIp = p2pEngine.getLocalP2pIp(),
+                            )
                         }
                     }
                 }
@@ -225,7 +229,11 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                         connectedAtMillis = System.currentTimeMillis(),
                     )
                     if (!host.isNullOrBlank()) {
-                        mediaEngine.startCallMedia(host, enableVideo = current.isVideo)
+                        mediaEngine.startCallMedia(
+                            peerHost = host,
+                            enableVideo = current.isVideo,
+                            localBindIp = p2pEngine.getLocalP2pIp(),
+                        )
                     } else {
                         _toastMessage.tryEmit("Call accepted, waiting for peer media route…")
                     }
@@ -252,6 +260,17 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
 
     fun isChatPeerConnected(chat: ChatThreadEntity): Boolean =
         p2pEngine.isPeerCurrentlyConnected(chat.peerId, chat.deviceAddress)
+
+    fun isChatPeerConnecting(chat: ChatThreadEntity): Boolean =
+        p2pEngine.isPeerConnecting(chat.peerId, chat.deviceAddress)
+
+    fun disconnectPeer() {
+        if (_activeCall.value != null) {
+            endCall()
+        }
+        p2pEngine.disconnect()
+        _toastMessage.tryEmit("Disconnected.")
+    }
 
     fun selectTab(tab: MainTab) {
         _currentTab.value = tab
@@ -336,8 +355,11 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         }
         val targetAddr = realAddr ?: matchingDiscovered?.deviceAddress
         if (!targetAddr.isNullOrBlank()) {
-            p2pEngine.connectToPeer(targetAddr, chat.peerName)
+            p2pEngine.reconnect(targetAddr, chat.peerName)
             _toastMessage.tryEmit("Connecting to ${chat.peerName}…")
+        } else if (p2pState.value.groupFormed) {
+            p2pEngine.reconnect("", chat.peerName)
+            _toastMessage.tryEmit("Reconnecting to ${chat.peerName}…")
         } else {
             p2pEngine.discoverPeers()
             _toastMessage.tryEmit("Scanning nearby for ${chat.peerName}…")
@@ -500,6 +522,10 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startCall(chat: ChatThreadEntity, isVideo: Boolean) {
+        if (!isChatPeerConnected(chat)) {
+            _toastMessage.tryEmit("Disconnected — tap Reconnect first.")
+            return
+        }
         val p = profile.value ?: return
         val callId = "call_${UUID.randomUUID().toString().take(10)}"
         p2pEngine.setCallActive(true)
@@ -525,9 +551,9 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
             if (!sent) {
                 val cur = _activeCall.value
                 if (cur?.callId == callId) {
-                    cleanupCallAndLog(cur, overrideLabel = "Call failed — peer offline")
+                    cleanupCallAndLog(cur, overrideLabel = "Call failed — disconnected")
                 }
-                _toastMessage.tryEmit("Peer is not connected right now. Tap Connect first.")
+                _toastMessage.tryEmit("Disconnected — tap Reconnect first.")
             }
         }
     }
@@ -551,7 +577,11 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
             )
             val host = p2pEngine.resolvePeerHost(call.peerId)
             if (!host.isNullOrBlank()) {
-                mediaEngine.startCallMedia(host, enableVideo = call.isVideo)
+                mediaEngine.startCallMedia(
+                    peerHost = host,
+                    enableVideo = call.isVideo,
+                    localBindIp = p2pEngine.getLocalP2pIp(),
+                )
             }
         }
     }

@@ -209,12 +209,15 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
             openChat != null -> {
                 val chat = openChat!!
                 val peerConnected = remember(chat, p2pState) { viewModel.isChatPeerConnected(chat) }
+                val peerConnecting = remember(chat, p2pState) { viewModel.isChatPeerConnecting(chat) }
                 ChatScreen(
                     chat = chat,
                     messages = openChatMessages,
                     isUnlocked = chat.chatId in unlockedChatIds,
                     isPeerConnected = peerConnected,
+                    isPeerConnecting = peerConnecting,
                     onConnectPeer = { viewModel.connectToChatPeer(chat) },
+                    onDisconnectPeer = { viewModel.disconnectPeer() },
                     onBack = { viewModel.closeChat() },
                     onVerifyPin = { pin -> viewModel.unlockChatWithPin(chat, pin) },
                     onBiometricUnlocked = { viewModel.unlockChatBiometric(chat.chatId) },

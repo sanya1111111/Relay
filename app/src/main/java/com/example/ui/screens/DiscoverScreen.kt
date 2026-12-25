@@ -236,6 +236,7 @@ fun DiscoverScreen(
 
                     val orbColor = when {
                         p2pState.isConnected -> StatusReady
+                        p2pState.isConnecting -> StatusWarning
                         !gate.isReadyForDiscovery -> Color(0xFF1A1F2C)
                         scanning -> AccentIce
                         else -> Color(0xFF22314A)
@@ -255,7 +256,12 @@ fun DiscoverScreen(
                             )
                             .border(
                                 width = 1.4.dp,
-                                color = if (p2pState.isConnected) StatusReady else if (gate.isReadyForDiscovery) AccentIce.copy(alpha = 0.7f) else GlassHairline,
+                                color = when {
+                                    p2pState.isConnected -> StatusReady
+                                    p2pState.isConnecting -> StatusWarning
+                                    gate.isReadyForDiscovery -> AccentIce.copy(alpha = 0.7f)
+                                    else -> GlassHairline
+                                },
                                 shape = CircleShape,
                             )
                             .clickable(enabled = gate.isReadyForDiscovery, onClick = onFindPeers)
@@ -268,13 +274,14 @@ fun DiscoverScreen(
                                 contentDescription = "Scan for nearby phones",
                                 tint = when {
                                     p2pState.isConnected -> StatusReady
+                                    p2pState.isConnecting -> StatusWarning
                                     gate.isReadyForDiscovery -> TextPrimary
                                     else -> TextTertiary
                                 },
                                 modifier = Modifier
                                     .size(48.dp)
                                     .graphicsLayer {
-                                        rotationZ = if (scanning && !p2pState.isConnected) spin else 0f
+                                        rotationZ = if ((scanning || p2pState.isConnecting) && !p2pState.isConnected) spin else 0f
                                     },
                             )
                             Spacer(modifier = Modifier.height(6.dp))
@@ -282,6 +289,7 @@ fun DiscoverScreen(
                                 text = when {
                                     !gate.isReadyForDiscovery -> "LOCKED"
                                     p2pState.isConnected -> "CONNECTED"
+                                    p2pState.isConnecting -> "CONNECTING"
                                     scanning -> "SCANNING"
                                     else -> "TAP SCAN"
                                 },
@@ -306,14 +314,31 @@ fun DiscoverScreen(
                     modifier = Modifier.padding(horizontal = 24.dp),
                 )
 
-                if (p2pState.isConnected) {
+                if (p2pState.isConnected || p2pState.isConnecting || p2pState.groupFormed) {
                     Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedButton(
-                        onClick = onDisconnect,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.testTag("discover_disconnect_button"),
-                    ) {
-                        Text("Disconnect", color = StatusWarning)
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (!p2pState.isConnected && p2pState.groupFormed) {
+                            Button(
+                                onClick = onFindPeers,
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = StatusReady,
+                                    contentColor = ObsidianBg,
+                                ),
+                            ) {
+                                Text("Reconnect", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onDisconnect,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.testTag("discover_disconnect_button"),
+                        ) {
+                            Text(
+                                if (p2pState.isConnecting && !p2pState.isConnected) "Cancel" else "Disconnect",
+                                color = StatusWarning,
+                            )
+                        }
                     }
                 }
             }
