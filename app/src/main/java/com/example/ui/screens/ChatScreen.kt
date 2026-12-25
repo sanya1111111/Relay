@@ -291,7 +291,6 @@ fun ChatScreen(
                         }
                     }
                     val subtitle = when (chat.linkType) {
-                        LinkType.SELF -> "E2EE loopback • On-device"
                         LinkType.RELAY -> "Relayed • ${chat.hopCount} hops • No live video"
                         else -> "Direct Wi-Fi P2P • 1 hop • E2EE"
                     }
@@ -956,7 +955,8 @@ private fun MessageBubbleRow(
                     tint = when (message.deliveryState) {
                         DeliveryState.DELIVERED -> StatusReady
                         DeliveryState.RELAYED -> palette.accent
-                        else -> TextTertiary
+                        DeliveryState.FAILED -> StatusDanger
+                        else -> TextSecondary
                     },
                     modifier = Modifier.size(13.dp),
                 )

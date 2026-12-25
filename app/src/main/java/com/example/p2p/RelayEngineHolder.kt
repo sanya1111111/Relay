@@ -25,6 +25,15 @@ object RelayEngineHolder {
     @Volatile
     private var cryptoInstance: E2eeCryptoManager? = null
 
+    @Volatile
+    private var mediaEngineInstance: MediaStreamEngine? = null
+
+    fun getMediaEngine(): MediaStreamEngine {
+        return mediaEngineInstance ?: synchronized(this) {
+            mediaEngineInstance ?: MediaStreamEngine().also { mediaEngineInstance = it }
+        }
+    }
+
     fun getEngine(context: Context): WifiDirectRelayEngine {
         val appCtx = context.applicationContext
         return engineInstance ?: synchronized(this) {

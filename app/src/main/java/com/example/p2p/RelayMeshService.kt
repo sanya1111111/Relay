@@ -66,16 +66,34 @@ class RelayMeshService : Service() {
         val engine = RelayEngineHolder.getEngine(applicationContext)
         val repository = RelayEngineHolder.getRepository(applicationContext)
         val profileStore = RelayEngineHolder.getProfileStore(applicationContext)
+        val crypto = RelayEngineHolder.getCrypto(applicationContext)
 
         serviceScope.launch {
             val nodeId = profileStore.ensureNodeId()
             val profile = profileStore.profileFlow.first()
-            engine.start(nodeId, profile.relayServiceEnabled)
+            engine.start(
+                nodeId = nodeId,
+                displayName = profile.displayName.ifBlank { "Relay Peer" },
+                publicKeyBase64 = crypto.getLocalPublicKeyBase64(),
+                relayEnabled = profile.relayServiceEnabled,
+            )
         }
 
         serviceScope.launch {
             engine.incomingPackets.collect { packet ->
                 repository.handleIncomingPacket(packet)
+            }
+        }
+
+        serviceScope.launch {
+            engine.peerHandshakes.collect { handshake ->
+                repository.handlePeerHandshake(handshake)
+            }
+        }
+
+        serviceScope.launch {
+            engine.deliveredAcks.collect { packetId ->
+                repository.markMessageDelivered(packetId)
             }
         }
 

@@ -3,6 +3,16 @@ package com.example.p2p
 import org.json.JSONArray
 import org.json.JSONObject
 
+object PacketKind {
+    const val HELLO = "HELLO"
+    const val CHAT = "CHAT"
+    const val ACK = "ACK"
+    const val CALL_INVITE = "CALL_INVITE"
+    const val CALL_ACCEPT = "CALL_ACCEPT"
+    const val CALL_REJECT = "CALL_REJECT"
+    const val CALL_END = "CALL_END"
+}
+
 /**
  * Wire envelope sent over direct Wi-Fi Direct TCP sockets and multi-hop app-to-app relay links.
  * Intermediate relay nodes inspect ONLY routing headers (packetId, recipientId, ttl, visitedNodes)
@@ -10,13 +20,21 @@ import org.json.JSONObject
  */
 data class RelayPacket(
     val packetId: String,
+    val kind: String = PacketKind.CHAT,
     val senderId: String,
     val senderName: String,
     val senderPublicKeyBase64: String,
+    val senderDeviceAddress: String = "",
     val recipientId: String,
-    val messageType: String,
-    val ciphertextBase64: String,
-    val ivBase64: String,
+    val messageType: String = "TEXT",
+    val ciphertextBase64: String = "",
+    val ivBase64: String = "",
+    val callId: String = "",
+    val isVideoCall: Boolean = false,
+    val mediaDataBase64: String = "",
+    val mediaName: String = "",
+    val mediaSizeBytes: Long = 0L,
+    val audioDurationSec: Int = 0,
     val hopCount: Int = 1,
     val ttl: Int = 4,
     val visitedNodes: List<String> = emptyList(),
@@ -25,13 +43,21 @@ data class RelayPacket(
     fun toJsonLine(): String {
         val obj = JSONObject().apply {
             put("packetId", packetId)
+            put("kind", kind)
             put("senderId", senderId)
             put("senderName", senderName)
             put("senderPublicKeyBase64", senderPublicKeyBase64)
+            put("senderDeviceAddress", senderDeviceAddress)
             put("recipientId", recipientId)
             put("messageType", messageType)
             put("ciphertextBase64", ciphertextBase64)
             put("ivBase64", ivBase64)
+            put("callId", callId)
+            put("isVideoCall", isVideoCall)
+            put("mediaDataBase64", mediaDataBase64)
+            put("mediaName", mediaName)
+            put("mediaSizeBytes", mediaSizeBytes)
+            put("audioDurationSec", audioDurationSec)
             put("hopCount", hopCount)
             put("ttl", ttl)
             put("visitedNodes", JSONArray(visitedNodes))
@@ -49,13 +75,21 @@ data class RelayPacket(
             }
             RelayPacket(
                 packetId = obj.getString("packetId"),
+                kind = obj.optString("kind", PacketKind.CHAT),
                 senderId = obj.getString("senderId"),
                 senderName = obj.optString("senderName", "Peer"),
                 senderPublicKeyBase64 = obj.optString("senderPublicKeyBase64"),
+                senderDeviceAddress = obj.optString("senderDeviceAddress"),
                 recipientId = obj.getString("recipientId"),
                 messageType = obj.optString("messageType", "TEXT"),
-                ciphertextBase64 = obj.getString("ciphertextBase64"),
-                ivBase64 = obj.getString("ivBase64"),
+                ciphertextBase64 = obj.optString("ciphertextBase64"),
+                ivBase64 = obj.optString("ivBase64"),
+                callId = obj.optString("callId"),
+                isVideoCall = obj.optBoolean("isVideoCall", false),
+                mediaDataBase64 = obj.optString("mediaDataBase64"),
+                mediaName = obj.optString("mediaName"),
+                mediaSizeBytes = obj.optLong("mediaSizeBytes", 0L),
+                audioDurationSec = obj.optInt("audioDurationSec", 0),
                 hopCount = obj.optInt("hopCount", 1),
                 ttl = obj.optInt("ttl", 4),
                 visitedNodes = visited,

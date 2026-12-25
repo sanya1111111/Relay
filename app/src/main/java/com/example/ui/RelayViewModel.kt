@@ -1,7 +1,9 @@
 package com.example.ui
 
 import android.app.Application
+import android.graphics.Bitmap
 import android.net.Uri
+import androidx.camera.core.ImageProxy
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -16,9 +18,12 @@ import com.example.data.prefs.LocalProfileStore
 import com.example.p2p.DiscoveredPeer
 import com.example.p2p.EnvironmentGateState
 import com.example.p2p.EnvironmentMonitor
+import com.example.p2p.MediaStreamEngine
 import com.example.p2p.P2pEngineState
+import com.example.p2p.PacketKind
 import com.example.p2p.RelayEngineHolder
 import com.example.p2p.RelayMeshService
+import com.example.p2p.RelayPacket
 import com.example.p2p.WifiDirectRelayEngine
 import com.example.util.MediaHelper
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -29,21 +34,33 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 enum class MainTab { CHATS, DISCOVER, SETTINGS }
 
+enum class CallPhase {
+    OUTGOING_RINGING,
+    INCOMING_RINGING,
+    CONNECTED,
+}
+
 @Immutable
 data class ActiveCallSession(
+    val callId: String,
     val chatId: String,
+    val peerId: String,
     val peerName: String,
     val isVideo: Boolean,
     val linkType: String,
     val hopCount: Int,
-    val startedAtMillis: Long = System.currentTimeMillis(),
+    val phase: CallPhase,
+    val connectedAtMillis: Long = 0L,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -52,15 +69,18 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     private val profileStore: LocalProfileStore = RelayEngineHolder.getProfileStore(application)
     private val crypto: E2eeCryptoManager = RelayEngineHolder.getCrypto(application)
     val p2pEngine: WifiDirectRelayEngine = RelayEngineHolder.getEngine(application)
+    private val mediaEngine: MediaStreamEngine = RelayEngineHolder.getMediaEngine()
     private val repository: RelayRepository = RelayEngineHolder.getRepository(application)
 
     val profile: StateFlow<LocalProfile?> = repository.profileFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val chats: StateFlow<List<ChatThreadEntity>> = repository.chatsFlow
+        .map { list -> list.filter { it.chatId != RelayRepository.LEGACY_SELF_CHAT_ID } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val p2pState: StateFlow<P2pEngineState> = p2pEngine.state
+    val remoteVideoFrame: StateFlow<Bitmap?> = mediaEngine.remoteVideoFrame
 
     private val _environmentGate = MutableStateFlow(EnvironmentMonitor.check(application))
     val environmentGate: StateFlow<EnvironmentGateState> = _environmentGate.asStateFlow()
@@ -93,19 +113,101 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
+            repository.removeSelfChat()
             val nodeId = profileStore.ensureNodeId()
-            val currentProfile = profile.value
-            p2pEngine.start(nodeId, currentProfile?.relayServiceEnabled ?: true)
+            val p = profileStore.profileFlow.first()
+            p2pEngine.start(
+                nodeId = nodeId,
+                displayName = p.displayName.ifBlank { "Relay Peer" },
+                publicKeyBase64 = crypto.getLocalPublicKeyBase64(),
+                relayEnabled = p.relayServiceEnabled,
+            )
             RelayMeshService.start(getApplication())
             refreshEnvironment()
+        }
+
+        // Listen for real incoming call signaling packets!
+        viewModelScope.launch {
+            p2pEngine.incomingCallSignals.collect { signal ->
+                handleCallSignal(signal)
+            }
+        }
+    }
+
+    private suspend fun handleCallSignal(signal: RelayPacket) {
+        when (signal.kind) {
+            PacketKind.CALL_INVITE -> {
+                if (_activeCall.value != null) {
+                    // Already on a call — auto-reject busy
+                    val p = profile.value
+                    repository.sendCallSignal(
+                        kind = PacketKind.CALL_REJECT,
+                        callId = signal.callId,
+                        senderId = p?.nodeId.orEmpty(),
+                        senderName = p?.displayName.orEmpty(),
+                        recipientPeerId = signal.senderId,
+                        isVideo = signal.isVideoCall,
+                    )
+                    return
+                }
+                val chatId = repository.openOrCreatePeerChat(
+                    peerId = signal.senderId,
+                    peerName = signal.senderName.ifBlank { "Peer" },
+                    deviceAddress = signal.senderDeviceAddress,
+                    hopCount = 1,
+                    linkType = LinkType.DIRECT,
+                    peerPubKey = signal.senderPublicKeyBase64,
+                )
+                p2pEngine.setCallActive(true)
+                _activeCall.value = ActiveCallSession(
+                    callId = signal.callId,
+                    chatId = chatId,
+                    peerId = signal.senderId,
+                    peerName = signal.senderName.ifBlank { "Peer" },
+                    isVideo = signal.isVideoCall,
+                    linkType = LinkType.DIRECT,
+                    hopCount = 1,
+                    phase = CallPhase.INCOMING_RINGING,
+                )
+            }
+
+            PacketKind.CALL_ACCEPT -> {
+                val current = _activeCall.value ?: return
+                if (current.callId == signal.callId || current.phase == CallPhase.OUTGOING_RINGING) {
+                    val host = p2pEngine.resolvePeerHost(signal.senderId)
+                    _activeCall.value = current.copy(
+                        phase = CallPhase.CONNECTED,
+                        connectedAtMillis = System.currentTimeMillis(),
+                    )
+                    if (!host.isNullOrBlank()) {
+                        mediaEngine.startCallMedia(host, enableVideo = current.isVideo)
+                    } else {
+                        _toastMessage.tryEmit("Call accepted, waiting for peer media route…")
+                    }
+                }
+            }
+
+            PacketKind.CALL_REJECT -> {
+                val current = _activeCall.value ?: return
+                if (current.callId == signal.callId || current.phase == CallPhase.OUTGOING_RINGING) {
+                    cleanupCallAndLog(current, overrideLabel = "Call declined")
+                    _toastMessage.tryEmit("${current.peerName} declined the call.")
+                }
+            }
+
+            PacketKind.CALL_END -> {
+                val current = _activeCall.value ?: return
+                if (current.callId == signal.callId) {
+                    cleanupCallAndLog(current, overrideLabel = null)
+                    _toastMessage.tryEmit("Call ended.")
+                }
+            }
         }
     }
 
     fun selectTab(tab: MainTab) {
         _currentTab.value = tab
-        if (tab == MainTab.DISCOVER) {
-            refreshEnvironment()
-        }
+        refreshEnvironment()
     }
 
     fun updateSearchQuery(query: String) {
@@ -128,8 +230,12 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
             }
             profileStore.saveProfile(cleanName, bio.trim(), savedAvatar)
             val nodeId = profileStore.ensureNodeId()
-            repository.ensureSelfNoteThread(nodeId, cleanName)
-            p2pEngine.start(nodeId, true)
+            p2pEngine.start(
+                nodeId = nodeId,
+                displayName = cleanName,
+                publicKeyBase64 = crypto.getLocalPublicKeyBase64(),
+                relayEnabled = true,
+            )
             RelayMeshService.start(getApplication())
             refreshEnvironment()
         }
@@ -149,6 +255,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 else -> null
             }
             profileStore.saveProfile(cleanName, bio.trim(), finalAvatar)
+            p2pEngine.updateIdentity(cleanName, crypto.getLocalPublicKeyBase64())
             _toastMessage.tryEmit("Profile saved locally.")
         }
     }
@@ -158,8 +265,8 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
             profileStore.setRelayEnabled(enabled)
             p2pEngine.setRelayForwardingEnabled(enabled)
             _toastMessage.tryEmit(
-                if (enabled) "Relay forwarding enabled (encrypted headers only)."
-                else "Relay forwarding paused — direct links only.",
+                if (enabled) "Relay forwarding enabled."
+                else "Relay forwarding paused.",
             )
         }
     }
@@ -176,6 +283,24 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         p2pEngine.connectToPeer(peer.deviceAddress, peer.deviceName)
     }
 
+    fun addAndConnectPeer(peer: DiscoveredPeer) {
+        refreshEnvironment()
+        RelayMeshService.start(getApplication())
+        viewModelScope.launch {
+            if (!peer.isConnected) {
+                p2pEngine.connectToPeer(peer.deviceAddress, peer.deviceName)
+            }
+            val chatId = repository.openOrCreatePeerChat(
+                peerId = "p2p_${peer.deviceAddress.replace(":", "")}",
+                peerName = peer.deviceName,
+                deviceAddress = peer.deviceAddress,
+                hopCount = peer.hopCount,
+                linkType = if (peer.hopCount > 1) LinkType.RELAY else LinkType.DIRECT,
+            )
+            openChat(chatId)
+        }
+    }
+
     fun openPeerChat(peer: DiscoveredPeer) {
         viewModelScope.launch {
             val chatId = repository.openOrCreatePeerChat(
@@ -189,15 +314,6 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun openSelfNotes() {
-        viewModelScope.launch {
-            val p = profile.value ?: LocalProfile()
-            val nodeId = p.nodeId.ifBlank { profileStore.ensureNodeId() }
-            repository.ensureSelfNoteThread(nodeId, p.displayName)
-            openChat(RelayRepository.SELF_CHAT_ID)
-        }
-    }
-
     fun openChat(chatId: String) {
         _openChatId.value = chatId
         viewModelScope.launch {
@@ -208,7 +324,6 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     fun closeChat() {
         val current = _openChatId.value
         if (current != null) {
-            // Re-lock locked chats when leaving so content stays protected
             _unlockedChatIds.value = _unlockedChatIds.value - current
         }
         _openChatId.value = null
@@ -227,9 +342,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setChatTheme(chatId: String, themeId: String) {
-        viewModelScope.launch {
-            repository.setChatTheme(chatId, themeId)
-        }
+        viewModelScope.launch { repository.setChatTheme(chatId, themeId) }
     }
 
     fun enableChatLock(chatId: String, pin: String, biometricEnabled: Boolean) {
@@ -252,12 +365,15 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         val chatId = _openChatId.value ?: return
         val p = profile.value ?: return
         viewModelScope.launch {
-            repository.sendTextMessage(
+            val sent = repository.sendTextMessage(
                 chatId = chatId,
                 text = text,
-                senderId = p.nodeId.ifBlank { "self" },
-                senderName = p.displayName.ifBlank { "Me" },
+                senderId = p.nodeId.ifBlank { "node-local" },
+                senderName = p.displayName.ifBlank { "Relay Peer" },
             )
+            if (!sent) {
+                _toastMessage.tryEmit("Message queued locally — pair & connect peer over Wi-Fi Direct first.")
+            }
         }
     }
 
@@ -272,7 +388,8 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
             }
             repository.sendMediaMessage(
                 chatId = chatId,
-                senderId = p.nodeId.ifBlank { "self" },
+                senderId = p.nodeId.ifBlank { "node-local" },
+                senderName = p.displayName.ifBlank { "Relay Peer" },
                 type = MessageType.IMAGE,
                 label = copied.displayName,
                 uri = copied.internalUri,
@@ -293,7 +410,8 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
             }
             repository.sendMediaMessage(
                 chatId = chatId,
-                senderId = p.nodeId.ifBlank { "self" },
+                senderId = p.nodeId.ifBlank { "node-local" },
+                senderName = p.displayName.ifBlank { "Relay Peer" },
                 type = MessageType.FILE,
                 label = copied.displayName,
                 uri = copied.internalUri,
@@ -309,7 +427,8 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.sendMediaMessage(
                 chatId = chatId,
-                senderId = p.nodeId.ifBlank { "self" },
+                senderId = p.nodeId.ifBlank { "node-local" },
+                senderName = p.displayName.ifBlank { "Relay Peer" },
                 type = MessageType.VOICE,
                 label = "Voice note",
                 uri = uri,
@@ -322,54 +441,135 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startCall(chat: ChatThreadEntity, isVideo: Boolean) {
         if (isVideo && chat.hopCount > 1) {
-            _toastMessage.tryEmit("Live video calls are limited to direct 1-hop links. Use voice notes or text over relay.")
+            _toastMessage.tryEmit("Live video calls are limited to direct 1-hop links.")
             return
         }
+        val p = profile.value ?: return
+        val callId = "call_${UUID.randomUUID().toString().take(10)}"
+        p2pEngine.setCallActive(true)
         _activeCall.value = ActiveCallSession(
+            callId = callId,
             chatId = chat.chatId,
+            peerId = chat.peerId,
             peerName = chat.peerName,
             isVideo = isVideo,
             linkType = chat.linkType,
             hopCount = chat.hopCount,
+            phase = CallPhase.OUTGOING_RINGING,
         )
+        viewModelScope.launch {
+            val sent = repository.sendCallSignal(
+                kind = PacketKind.CALL_INVITE,
+                callId = callId,
+                senderId = p.nodeId,
+                senderName = p.displayName.ifBlank { "Relay Peer" },
+                recipientPeerId = chat.peerId,
+                isVideo = isVideo,
+            )
+            if (!sent) {
+                val cur = _activeCall.value
+                if (cur?.callId == callId) {
+                    cleanupCallAndLog(cur, overrideLabel = "Call failed — peer offline")
+                }
+                _toastMessage.tryEmit("Peer is not connected over Wi-Fi Direct right now.")
+            }
+        }
+    }
+
+    fun acceptIncomingCall() {
+        val call = _activeCall.value ?: return
+        if (call.phase != CallPhase.INCOMING_RINGING) return
+        val p = profile.value ?: return
+        _activeCall.value = call.copy(
+            phase = CallPhase.CONNECTED,
+            connectedAtMillis = System.currentTimeMillis(),
+        )
+        viewModelScope.launch {
+            repository.sendCallSignal(
+                kind = PacketKind.CALL_ACCEPT,
+                callId = call.callId,
+                senderId = p.nodeId,
+                senderName = p.displayName.ifBlank { "Relay Peer" },
+                recipientPeerId = call.peerId,
+                isVideo = call.isVideo,
+            )
+            val host = p2pEngine.resolvePeerHost(call.peerId)
+            if (!host.isNullOrBlank()) {
+                mediaEngine.startCallMedia(host, enableVideo = call.isVideo)
+            }
+        }
+    }
+
+    fun declineIncomingCall() {
+        val call = _activeCall.value ?: return
+        val p = profile.value ?: return
+        viewModelScope.launch {
+            repository.sendCallSignal(
+                kind = PacketKind.CALL_REJECT,
+                callId = call.callId,
+                senderId = p.nodeId,
+                senderName = p.displayName.ifBlank { "Relay Peer" },
+                recipientPeerId = call.peerId,
+                isVideo = call.isVideo,
+            )
+        }
+        cleanupCallAndLog(call, overrideLabel = "Declined call")
     }
 
     fun endCall() {
         val call = _activeCall.value ?: return
-        val durationSec = ((System.currentTimeMillis() - call.startedAtMillis) / 1000L).toInt().coerceAtLeast(1)
-        val senderId = profile.value?.nodeId.orEmpty().ifBlank { "self" }
-        _activeCall.value = null
+        val p = profile.value ?: return
         viewModelScope.launch {
-            repository.logCallEvent(call.chatId, senderId, call.isVideo, durationSec)
+            repository.sendCallSignal(
+                kind = PacketKind.CALL_END,
+                callId = call.callId,
+                senderId = p.nodeId,
+                senderName = p.displayName.ifBlank { "Relay Peer" },
+                recipientPeerId = call.peerId,
+                isVideo = call.isVideo,
+            )
+        }
+        cleanupCallAndLog(call, overrideLabel = null)
+    }
+
+    private fun cleanupCallAndLog(call: ActiveCallSession, overrideLabel: String?) {
+        mediaEngine.stopAll()
+        p2pEngine.setCallActive(false)
+        _activeCall.value = null
+        val durationSec = if (call.connectedAtMillis > 0L) {
+            ((System.currentTimeMillis() - call.connectedAtMillis) / 1000L).toInt().coerceAtLeast(1)
+        } else {
+            0
+        }
+        val senderId = profile.value?.nodeId.orEmpty().ifBlank { "node-local" }
+        viewModelScope.launch {
+            repository.logCallEvent(call.chatId, senderId, call.isVideo, durationSec, overrideLabel)
         }
     }
+
+    fun setCallMuted(muted: Boolean) = mediaEngine.setMuted(muted)
+    fun setCallSpeaker(enabled: Boolean) = mediaEngine.setSpeakerEnabled(enabled)
+    fun sendLocalVideoFrame(image: ImageProxy, mirrorFrontCamera: Boolean) =
+        mediaEngine.sendCameraFrame(image, mirrorFrontCamera)
 
     fun deleteChat(chatId: String) {
         viewModelScope.launch {
             repository.deleteChat(chatId)
-            if (_openChatId.value == chatId) {
-                _openChatId.value = null
-            }
+            if (_openChatId.value == chatId) _openChatId.value = null
             _toastMessage.tryEmit("Conversation deleted locally.")
         }
     }
 
     fun deleteMessage(messageId: String) {
-        viewModelScope.launch {
-            repository.deleteMessage(messageId)
-        }
+        viewModelScope.launch { repository.deleteMessage(messageId) }
     }
 
     fun exportBackup(uri: Uri) {
         val currentProfile = profile.value ?: return
         viewModelScope.launch {
             repository.exportBackup(uri, currentProfile)
-                .onSuccess { count ->
-                    _toastMessage.tryEmit("Backup saved ($count messages exported).")
-                }
-                .onFailure { err ->
-                    _toastMessage.tryEmit("Backup failed: ${err.message ?: "unknown error"}")
-                }
+                .onSuccess { count -> _toastMessage.tryEmit("Backup saved ($count messages exported).") }
+                .onFailure { err -> _toastMessage.tryEmit("Backup failed: ${err.message ?: "unknown error"}") }
         }
     }
 
@@ -381,18 +581,15 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun getLocalFingerprint(): String {
-        val pub = crypto.getLocalPublicKeyBase64()
-        return crypto.computeSafetyNumber(pub)
-    }
+    fun getLocalFingerprint(): String =
+        crypto.computeSafetyNumber(crypto.getLocalPublicKeyBase64())
 
     fun showMessage(msg: String) {
         _toastMessage.tryEmit(msg)
     }
 
     override fun onCleared() {
-        // Intentionally do NOT stop p2pEngine here: the connection stays alive in the background
-        // via RelayMeshService until the user swipes the app away from Recents or disconnects.
+        // Keep P2P engine alive in background via RelayMeshService!
         super.onCleared()
     }
 }

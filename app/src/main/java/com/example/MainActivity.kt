@@ -109,6 +109,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
     val openChatMessages by viewModel.openChatMessages.collectAsStateWithLifecycle()
     val unlockedChatIds by viewModel.unlockedChatIds.collectAsStateWithLifecycle()
     val activeCall by viewModel.activeCall.collectAsStateWithLifecycle()
+    val remoteVideoFrame by viewModel.remoteVideoFrame.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -143,7 +144,13 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                 val call = activeCall!!
                 CallOverlayScreen(
                     call = call,
+                    remoteVideoFrame = remoteVideoFrame,
+                    onAcceptCall = { viewModel.acceptIncomingCall() },
+                    onDeclineCall = { viewModel.declineIncomingCall() },
                     onEndCall = { viewModel.endCall() },
+                    onMuteChange = { viewModel.setCallMuted(it) },
+                    onSpeakerChange = { viewModel.setCallSpeaker(it) },
+                    onLocalVideoFrame = { img, mirror -> viewModel.sendLocalVideoFrame(img, mirror) },
                 )
             }
 
@@ -326,10 +333,10 @@ private fun MainTabContent(
                 gate = gate,
                 p2pState = p2pState,
                 onSearchChange = { viewModel.updateSearchQuery(it) },
+                onRefreshEnvironment = { viewModel.refreshEnvironment() },
                 onOpenChat = { viewModel.openChat(it) },
+                onAddPeer = { viewModel.addAndConnectPeer(it) },
                 onOpenDiscover = { viewModel.selectTab(MainTab.DISCOVER) },
-                onOpenSelfNotes = { viewModel.openSelfNotes() },
-                onNotify = { viewModel.showMessage(it) },
             )
 
             MainTab.DISCOVER -> DiscoverScreen(
@@ -342,7 +349,6 @@ private fun MainTabContent(
                 onOpenPeerChat = { viewModel.openPeerChat(it) },
                 onDisconnect = { viewModel.p2pEngine.disconnect() },
                 onToggleRelay = { viewModel.setRelayServiceEnabled(it) },
-                onNotify = { viewModel.showMessage(it) },
             )
 
             MainTab.SETTINGS -> SettingsScreen(
