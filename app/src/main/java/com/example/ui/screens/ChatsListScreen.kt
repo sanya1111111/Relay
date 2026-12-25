@@ -5,8 +5,11 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,27 +27,36 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material.icons.rounded.WifiTethering
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,8 +66,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.layout.heightIn
+import com.example.ui.theme.GlassSurface
 import com.example.R
 import com.example.data.ConnectionRequestItem
 import com.example.data.RelayRepository
@@ -96,10 +114,18 @@ fun ChatsListScreen(
     onOpenDiscover: () -> Unit,
     typingPeerIds: Set<String> = emptySet(),
     peerActivities: Map<String, String> = emptyMap(),
+    blockedPeerKeys: Set<String> = emptySet(),
     connectionRequests: List<ConnectionRequestItem> = emptyList(),
+    onToggleBlockChat: (ChatThreadEntity) -> Unit = {},
+    onEnableLockChat: (chatId: String, pin: String, biometric: Boolean) -> Unit = { _, _, _ -> },
+    onDisableLockChat: (chatId: String) -> Unit = {},
+    onDeleteChat: (chatId: String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    var longPressTargetChat by remember { mutableStateOf<ChatThreadEntity?>(null) }
+    var lockConfigTargetChat by remember { mutableStateOf<ChatThreadEntity?>(null) }
+    var deleteConfirmTargetChat by remember { mutableStateOf<ChatThreadEntity?>(null) }
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) {
@@ -417,17 +443,267 @@ fun ChatsListScreen(
                 val connecting = !connected && isChatConnecting(chat, p2pState)
                 val approval = findApprovalStatus(chat, connectionRequests)
                 val activity = if (connected) peerActivities[chat.peerId] else null
+                val blocked = isChatBlocked(chat, blockedPeerKeys)
                 ChatThreadCard(
                     chat = chat,
                     isConnected = connected,
                     isConnecting = connecting,
                     isTyping = connected && chat.peerId in typingPeerIds,
                     peerActivity = activity,
+                    isBlocked = blocked,
                     approvalStatus = approval,
                     onClick = { onOpenChat(chat.chatId) },
+                    onLongClick = { longPressTargetChat = chat },
                 )
             }
         }
+    }
+
+    // Long-press action overlay tied visually to the selected chat
+    longPressTargetChat?.let { target ->
+        val blocked = isChatBlocked(target, blockedPeerKeys)
+        ChatThreadActionDialog(
+            chat = target,
+            isBlocked = blocked,
+            onDismiss = { longPressTargetChat = null },
+            onLockAction = {
+                longPressTargetChat = null
+                lockConfigTargetChat = target
+            },
+            onBlockToggle = {
+                longPressTargetChat = null
+                onToggleBlockChat(target)
+            },
+            onDelete = {
+                longPressTargetChat = null
+                deleteConfirmTargetChat = target
+            },
+        )
+    }
+
+    // Lock / Unlock PIN dialog triggered straight from Home long-press
+    lockConfigTargetChat?.let { target ->
+        var pin by remember(target.chatId) { mutableStateOf("") }
+        var bio by remember(target.chatId) { mutableStateOf(target.biometricEnabled) }
+        val supportsBio = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+        AlertDialog(
+            onDismissRequest = { lockConfigTargetChat = null },
+            containerColor = GlassSurface,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary,
+            title = { Text(if (target.lockEnabled) "Manage Lock • ${target.peerName}" else "Lock Chat • ${target.peerName}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Set a 4-digit PIN to protect this conversation.", style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(
+                        value = pin,
+                        onValueChange = { if (it.length <= 4 && it.all { ch -> ch.isDigit() }) pin = it },
+                        label = { Text("4-digit PIN") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        colors = glassTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (supportsBio) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            Text("Allow biometric unlock", style = MaterialTheme.typography.bodyMedium, color = TextPrimary, modifier = Modifier.weight(1f))
+                            Switch(
+                                checked = bio,
+                                onCheckedChange = { bio = it },
+                                colors = SwitchDefaults.colors(checkedThumbColor = ObsidianBg, checkedTrackColor = AccentIce),
+                            )
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                if (target.lockEnabled) {
+                    TextButton(onClick = {
+                        onDisableLockChat(target.chatId)
+                        lockConfigTargetChat = null
+                    }) {
+                        Text("Remove Lock", color = StatusDanger)
+                    }
+                } else {
+                    TextButton(onClick = { lockConfigTargetChat = null }) {
+                        Text("Cancel", color = TextSecondary)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onEnableLockChat(target.chatId, pin, bio)
+                        lockConfigTargetChat = null
+                    },
+                    enabled = pin.length == 4,
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentIce, contentColor = ObsidianBg),
+                ) {
+                    Text("Save Lock", fontWeight = FontWeight.SemiBold)
+                }
+            },
+        )
+    }
+
+    // Confirm chat deletion dialog
+    deleteConfirmTargetChat?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteConfirmTargetChat = null },
+            containerColor = GlassSurface,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary,
+            title = { Text("Delete chat with ${target.peerName}?") },
+            text = { Text("This removes the local conversation and messages from this phone.") },
+            dismissButton = {
+                TextButton(onClick = { deleteConfirmTargetChat = null }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteChat(target.chatId)
+                        deleteConfirmTargetChat = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusDanger, contentColor = Color.White),
+                ) {
+                    Text("Delete", fontWeight = FontWeight.SemiBold)
+                }
+            },
+        )
+    }
+}
+
+private fun isChatBlocked(chat: ChatThreadEntity, blockedKeys: Set<String>): Boolean {
+    if (blockedKeys.isEmpty()) return false
+    if (chat.peerId.isNotBlank() && chat.peerId in blockedKeys) return true
+    val addr = chat.deviceAddress.trim().lowercase()
+    return addr.isNotBlank() && addr != RelayRepository.PLACEHOLDER_MAC.lowercase() && addr in blockedKeys
+}
+
+@Composable
+private fun ChatThreadActionDialog(
+    chat: ChatThreadEntity,
+    isBlocked: Boolean,
+    onDismiss: () -> Unit,
+    onLockAction: () -> Unit,
+    onBlockToggle: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val palette = ChatThemes.byId(chat.themeId)
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xA6030408))
+                .clickable(onClick = onDismiss),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .padding(horizontal = 24.dp)
+                    .clickable(enabled = false, onClick = {}),
+            ) {
+                // Highlighted chat header card so the user clearly sees which chat is selected
+                GlassCard(
+                    shape = RoundedCornerShape(22.dp),
+                    borderColor = palette.accent.copy(alpha = 0.55f),
+                    contentPadding = PaddingValues(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        MonogramAvatar(
+                            name = chat.peerName,
+                            avatarUri = chat.peerAvatarUri,
+                            size = 46.dp,
+                            accentColor = palette.accent,
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = chat.peerName,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = if (isBlocked) "Blocked" else chat.lastMessagePreview,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isBlocked) StatusDanger else TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                // Action menu right underneath the selected chat card
+                GlassCard(
+                    shape = RoundedCornerShape(22.dp),
+                    borderColor = GlassHairline,
+                    contentPadding = PaddingValues(vertical = 6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    ChatActionRow(
+                        icon = if (chat.lockEnabled) Icons.Rounded.LockOpen else Icons.Rounded.Lock,
+                        label = if (chat.lockEnabled) "Manage Chat Lock" else "Lock Chat",
+                        tint = StatusWarning,
+                        testTag = "chat_lp_lock",
+                        onClick = onLockAction,
+                    )
+                    HorizontalDivider(color = GlassHairline, thickness = 0.5.dp)
+                    ChatActionRow(
+                        icon = Icons.Rounded.Block,
+                        label = if (isBlocked) "Unblock ${chat.peerName}" else "Block ${chat.peerName}",
+                        tint = StatusWarning,
+                        testTag = "chat_lp_block",
+                        onClick = onBlockToggle,
+                    )
+                    HorizontalDivider(color = GlassHairline, thickness = 0.5.dp)
+                    ChatActionRow(
+                        icon = Icons.Rounded.DeleteOutline,
+                        label = "Delete Chat",
+                        tint = StatusDanger,
+                        testTag = "chat_lp_delete",
+                        onClick = onDelete,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatActionRow(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    testTag: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 18.dp, vertical = 12.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(imageVector = icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+        Spacer(modifier = Modifier.width(14.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.titleSmall,
+            color = if (tint == StatusDanger) StatusDanger else TextPrimary,
+            fontWeight = FontWeight.Medium,
+        )
     }
 }
 
@@ -492,6 +768,7 @@ private fun findApprovalStatus(
     return null
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatThreadCard(
     chat: ChatThreadEntity,
@@ -499,17 +776,23 @@ private fun ChatThreadCard(
     isConnecting: Boolean,
     isTyping: Boolean,
     peerActivity: String?,
+    isBlocked: Boolean,
     approvalStatus: RequestStatus?,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
 ) {
     val palette = ChatThemes.byId(chat.themeId)
     GlassCard(
         shape = RoundedCornerShape(20.dp),
-        borderColor = GlassHairline,
+        borderColor = if (isBlocked) StatusDanger.copy(alpha = 0.45f) else GlassHairline,
         contentPadding = PaddingValues(14.dp),
-        onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+            )
             .testTag("chat_item_${chat.chatId}"),
     ) {
         Row(
@@ -604,6 +887,7 @@ private fun ChatThreadCard(
 
                 StatusPill(
                     label = when {
+                        isBlocked -> "BLOCKED"
                         approvalStatus == RequestStatus.REJECTED -> "REJECTED"
                         approvalStatus == RequestStatus.PENDING_INCOMING -> "REQUEST • ACCEPT/REJECT"
                         approvalStatus == RequestStatus.PENDING_OUTGOING -> "PENDING APPROVAL"
@@ -613,6 +897,7 @@ private fun ChatThreadCard(
                         else -> "DISCONNECTED • RECONNECT"
                     },
                     tint = when {
+                        isBlocked -> StatusDanger
                         approvalStatus == RequestStatus.REJECTED -> StatusDanger
                         approvalStatus == RequestStatus.PENDING_INCOMING ||
                             approvalStatus == RequestStatus.PENDING_OUTGOING -> StatusWarning
@@ -620,7 +905,7 @@ private fun ChatThreadCard(
                         isConnecting -> StatusWarning
                         else -> StatusDanger
                     },
-                    icon = Icons.Rounded.Shield,
+                    icon = if (isBlocked) Icons.Rounded.Block else Icons.Rounded.Shield,
                 )
             }
         }

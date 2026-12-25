@@ -8,6 +8,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.crypto.E2eeCryptoManager
+import com.example.data.ChatPrefsStore
 import com.example.data.ConnectionRequestItem
 import com.example.data.ConnectionRequestStore
 import com.example.data.MessageMeta
@@ -83,6 +84,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     private val repository: RelayRepository = RelayEngineHolder.getRepository(application)
     val requestStore: ConnectionRequestStore = RelayEngineHolder.getRequestStore(application)
     private val metaStore: MessageMetaStore = RelayEngineHolder.getMessageMetaStore(application)
+    private val chatPrefs: ChatPrefsStore = RelayEngineHolder.getChatPrefsStore(application)
 
     val profile: StateFlow<LocalProfile?> = repository.profileFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
@@ -101,6 +103,9 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     val remoteVideoFrame: StateFlow<Bitmap?> = mediaEngine.remoteVideoFrame
     val transferProgress: StateFlow<Map<String, TransferProgress>> = RelayEngineHolder.transferProgress
     val messageMeta: StateFlow<Map<String, MessageMeta>> = metaStore.metaFlow
+    val blockedPeerKeys: StateFlow<Set<String>> = chatPrefs.blockedFlow
+    val chatWallpapers: StateFlow<Map<String, String>> = chatPrefs.wallpapersFlow
+    val quickLikeEmojis: StateFlow<Map<String, String>> = chatPrefs.quickEmojisFlow
 
     private val _environmentGate = MutableStateFlow(EnvironmentMonitor.check(application))
     val environmentGate: StateFlow<EnvironmentGateState> = _environmentGate.asStateFlow()
@@ -297,6 +302,9 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun handleCallSignal(signal: RelayPacket) {
         when (signal.kind) {
             PacketKind.CALL_INVITE -> {
+                if (chatPrefs.isBlocked(signal.senderId, signal.senderDeviceAddress)) {
+                    return
+                }
                 if (!requestStore.isAccepted(signal.senderId, signal.senderDeviceAddress)) {
                     return
                 }
@@ -384,6 +392,45 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
 
     fun isChatApproved(chat: ChatThreadEntity): Boolean =
         requestStore.isAccepted(chat.peerId, chat.deviceAddress)
+
+    fun isChatBlocked(chat: ChatThreadEntity): Boolean =
+        chatPrefs.isBlocked(chat.peerId, chat.deviceAddress)
+
+    fun toggleBlockChat(chat: ChatThreadEntity) {
+        val nowBlocked = chatPrefs.toggleBlock(chat.peerId, chat.deviceAddress)
+        _toastMessage.tryEmit(
+            if (nowBlocked) "Blocked ${chat.peerName}." else "Unblocked ${chat.peerName}.",
+        )
+    }
+
+    fun setChatWallpaper(chatId: String, uri: Uri) {
+        viewModelScope.launch {
+            val copied = withContext(Dispatchers.IO) {
+                MediaHelper.copyUriToInternal(
+                    context = getApplication(),
+                    sourceUri = uri,
+                    subdir = "chat_wallpapers",
+                    defaultExt = "jpg",
+                )
+            }
+            if (copied != null) {
+                chatPrefs.setWallpaper(chatId, copied.internalUri)
+                _toastMessage.tryEmit("Chat wallpaper updated.")
+            } else {
+                _toastMessage.tryEmit("Could not load wallpaper image.")
+            }
+        }
+    }
+
+    fun clearChatWallpaper(chatId: String) {
+        chatPrefs.setWallpaper(chatId, null)
+        _toastMessage.tryEmit("Wallpaper removed.")
+    }
+
+    fun setQuickLikeEmoji(chatId: String, emoji: String) {
+        chatPrefs.setQuickEmoji(chatId, emoji)
+        _toastMessage.tryEmit("Quick button set to $emoji")
+    }
 
     fun acceptConnectionRequest(item: ConnectionRequestItem) {
         val nm = getApplication<Application>().getSystemService(android.content.Context.NOTIFICATION_SERVICE)
@@ -958,6 +1005,10 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startCall(chat: ChatThreadEntity, isVideo: Boolean) {
+        if (isChatBlocked(chat)) {
+            _toastMessage.tryEmit("Unblock ${chat.peerName} first to start a call.")
+            return
+        }
         if (!isChatApproved(chat)) {
             val status = getChatApprovalStatus(chat)
             _toastMessage.tryEmit(
@@ -1064,6 +1115,8 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun cleanupCallAndLog(call: ActiveCallSession, overrideLabel: String?) {
+        RelayEngineHolder.activeIncomingCallId = null
+        RelayMeshService.stopCallRingtoneAndDismissNotification(getApplication())
         mediaEngine.stopAll()
         p2pEngine.setCallActive(false)
         _activeCall.value = null

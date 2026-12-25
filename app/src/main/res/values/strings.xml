@@ -28,6 +28,9 @@
     <string name="notif_action_accept">Accept</string>
     <string name="notif_action_decline">Decline</string>
     <string name="notif_action_reject">Reject</string>
+    <string name="notif_action_reply">Reply</string>
+    <string name="notif_calls_channel_name">OF Chat Incoming Calls</string>
+    <string name="notif_calls_channel_desc">Full ringtone alerts with Accept and Reject buttons for incoming P2P calls.</string>
     <string name="cd_requests">Connection requests</string>
     <string name="developer_contact_title">Contact Developer</string>
     <string name="developer_contact_subtitle">ডেভেলপারের সাথে যোগাযোগ করুন • Facebook</string>

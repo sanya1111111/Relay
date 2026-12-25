@@ -47,16 +47,19 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -172,7 +175,7 @@ private sealed class ChatListItem {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun ChatScreen(
     chat: ChatThreadEntity,
@@ -187,6 +190,13 @@ fun ChatScreen(
     localNodeId: String = "",
     transferProgress: Map<String, TransferProgress> = emptyMap(),
     approvalStatus: RequestStatus? = null,
+    wallpaperUri: String? = null,
+    quickLikeEmoji: String = "👍",
+    isPeerBlocked: Boolean = false,
+    onToggleBlock: () -> Unit = {},
+    onPickWallpaper: (Uri) -> Unit = {},
+    onClearWallpaper: () -> Unit = {},
+    onSetQuickLikeEmoji: (String) -> Unit = {},
     onAcceptRequest: () -> Unit = {},
     onRejectRequest: () -> Unit = {},
     onSendRequest: () -> Unit = {},
@@ -246,6 +256,7 @@ fun ChatScreen(
     var showThemeSheet by remember { mutableStateOf(false) }
     var showLockDialog by remember { mutableStateOf(false) }
     var showSafetyDialog by remember { mutableStateOf(false) }
+    var showQuickEmojiPicker by remember { mutableStateOf(false) }
 
     var replyTarget by remember { mutableStateOf<MessageEntity?>(null) }
     var actionTargetMessage by remember { mutableStateOf<MessageEntity?>(null) }
@@ -295,6 +306,15 @@ fun ChatScreen(
             onSendFilesBatch(uris, replyTarget)
             replyTarget = null
             showAttachBar = false
+        }
+    }
+
+    val wallpaperPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) {
+            onPickWallpaper(uri)
+            showThemeSheet = false
         }
     }
 
@@ -366,10 +386,10 @@ fun ChatScreen(
         }
     }
 
-    val quickEmojis = remember { listOf("👍", "🔥", "😂", "✨", "❤️", "🚀", "🌊") }
+    val haptic = LocalHapticFeedback.current
     val emojiPreview = remember(composerText) { EmojiUtils.analyze(composerText) }
     val isApproved = approvalStatus == RequestStatus.ACCEPTED
-    val canCall = isPeerConnected && isApproved
+    val canCall = isPeerConnected && isApproved && !isPeerBlocked
     val isPeerRecording = peerActivity == "RECORDING"
     val isPeerTypingNow = peerActivity == "TYPING" || (peerActivity == null && isPeerTyping)
 
@@ -404,6 +424,19 @@ fun ChatScreen(
         baseColor = palette.backgroundBase,
         glowColor = palette.ambientGlow,
     ) {
+        if (!wallpaperUri.isNullOrBlank()) {
+            AsyncImage(
+                model = wallpaperUri,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(palette.backgroundBase.copy(alpha = 0.56f)),
+            )
+        }
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -589,6 +622,25 @@ fun ChatScreen(
                             },
                         )
                         DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (isPeerBlocked) "Unblock ${chat.peerName}" else "Block ${chat.peerName}",
+                                    color = if (isPeerBlocked) StatusReady else StatusWarning,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.Block,
+                                    null,
+                                    tint = if (isPeerBlocked) StatusReady else StatusWarning,
+                                )
+                            },
+                            onClick = {
+                                showMenu = false
+                                onToggleBlock()
+                            },
+                        )
+                        DropdownMenuItem(
                             text = { Text("Delete Chat", color = StatusDanger) },
                             leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = StatusDanger) },
                             onClick = {
@@ -596,6 +648,38 @@ fun ChatScreen(
                                 onDeleteChat()
                             },
                         )
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = isPeerBlocked) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(StatusDanger.copy(alpha = 0.16f))
+                        .border(0.5.dp, StatusDanger.copy(alpha = 0.35f))
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                        .testTag("chat_blocked_banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Block,
+                        contentDescription = null,
+                        tint = StatusDanger,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "You blocked ${chat.peerName}. Incoming messages and calls are muted.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextPrimary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = onToggleBlock,
+                        modifier = Modifier.testTag("chat_unblock_button"),
+                    ) {
+                        Text("Unblock", color = StatusReady, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -904,62 +988,41 @@ fun ChatScreen(
                 }
             }
 
-            // Expandable Attach / Quick Jumbo Emoji Bar
+            // Expandable Attach Bar (Photos/Videos, Files, Theme)
             AnimatedVisibility(visible = showAttachBar) {
-                Column(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(palette.backgroundBase.copy(alpha = 0.92f))
                         .border(0.5.dp, GlassHairline)
                         .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        AttachChip(
-                            icon = Icons.Rounded.Image,
-                            label = "Photos/Videos",
-                            tint = palette.accent,
-                            onClick = {
-                                mediaBatchPicker.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
-                                )
-                            },
-                        )
-                        AttachChip(
-                            icon = Icons.AutoMirrored.Rounded.InsertDriveFile,
-                            label = "Files",
-                            tint = palette.accent,
-                            onClick = { fileBatchPicker.launch(arrayOf("*/*")) },
-                        )
-                        AttachChip(
-                            icon = Icons.Rounded.Palette,
-                            label = "Theme",
-                            tint = palette.accent,
-                            onClick = {
-                                showAttachBar = false
-                                showThemeSheet = true
-                            },
-                        )
-                    }
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(quickEmojis) { emoji ->
-                            Box(
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(Color(0x14FFFFFF))
-                                    .border(0.6.dp, GlassHairline, RoundedCornerShape(12.dp))
-                                    .clickable {
-                                        onSendTextWithReply(emoji, replyTarget)
-                                        replyTarget = null
-                                        showAttachBar = false
-                                    },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(text = emoji, fontSize = 22.sp)
-                            }
-                        }
-                    }
+                    AttachChip(
+                        icon = Icons.Rounded.Image,
+                        label = "Photos/Videos",
+                        tint = palette.accent,
+                        onClick = {
+                            mediaBatchPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+                            )
+                        },
+                    )
+                    AttachChip(
+                        icon = Icons.AutoMirrored.Rounded.InsertDriveFile,
+                        label = "Files",
+                        tint = palette.accent,
+                        onClick = { fileBatchPicker.launch(arrayOf("*/*")) },
+                    )
+                    AttachChip(
+                        icon = Icons.Rounded.Palette,
+                        label = "Theme",
+                        tint = palette.accent,
+                        onClick = {
+                            showAttachBar = false
+                            showThemeSheet = true
+                        },
+                    )
                 }
             }
 
@@ -1143,65 +1206,106 @@ fun ChatScreen(
                         )
                     }
                 } else {
-                    Box(
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(CircleShape)
-                            .background(
-                                when {
-                                    !isApproved -> Color(0x0DFFFFFF)
-                                    isRecording -> StatusDanger
-                                    else -> Color(0x1EFFFFFF)
-                                },
-                            )
-                            .border(0.7.dp, GlassHairline, CircleShape)
-                            .clickable(enabled = isApproved) {
-                                if (isRecording) {
-                                    isRecording = false
-                                    val saved = voiceRecorder.stopAndSave()
-                                    if (saved != null) {
-                                        onSendVoiceNoteWithReply(
-                                            saved.internalUri,
-                                            saved.displayName,
-                                            saved.sizeBytes.toInt().coerceAtLeast(1),
-                                            replyTarget,
-                                        )
-                                        replyTarget = null
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        // Mic button positioned slightly inward beside the input field
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        !isApproved -> Color(0x0DFFFFFF)
+                                        isRecording -> StatusDanger
+                                        else -> Color(0x1EFFFFFF)
+                                    },
+                                )
+                                .border(0.7.dp, GlassHairline, CircleShape)
+                                .clickable(enabled = isApproved) {
+                                    if (isRecording) {
+                                        isRecording = false
+                                        val saved = voiceRecorder.stopAndSave()
+                                        if (saved != null) {
+                                            onSendVoiceNoteWithReply(
+                                                saved.internalUri,
+                                                saved.displayName,
+                                                saved.sizeBytes.toInt().coerceAtLeast(1),
+                                                replyTarget,
+                                            )
+                                            replyTarget = null
+                                        } else {
+                                            onNotify("Voice note was too short or failed to record.")
+                                        }
                                     } else {
-                                        onNotify("Voice note was too short or failed to record.")
-                                    }
-                                } else {
-                                    if (EnvironmentMonitor.hasAudioPermission(context)) {
-                                        voiceRecorder.start()
-                                            .onSuccess { isRecording = true }
-                                            .onFailure { onNotify("Microphone unavailable on this device.") }
-                                    } else {
-                                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        if (EnvironmentMonitor.hasAudioPermission(context)) {
+                                            voiceRecorder.start()
+                                                .onSuccess { isRecording = true }
+                                                .onFailure { onNotify("Microphone unavailable on this device.") }
+                                        } else {
+                                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        }
                                     }
                                 }
-                            }
-                            .testTag("chat_mic_button"),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = if (isRecording) Icons.Rounded.Stop else Icons.Rounded.Mic,
-                            contentDescription = stringResource(
-                                if (isRecording) R.string.cd_stop_voice else R.string.cd_record_voice,
-                            ),
-                            tint = when {
-                                !isApproved -> TextTertiary
-                                isRecording -> ObsidianBg
-                                else -> TextPrimary
-                            },
-                            modifier = Modifier.size(21.dp),
-                        )
+                                .testTag("chat_mic_button"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (isRecording) Icons.Rounded.Stop else Icons.Rounded.Mic,
+                                contentDescription = stringResource(
+                                    if (isRecording) R.string.cd_stop_voice else R.string.cd_record_voice,
+                                ),
+                                tint = when {
+                                    !isApproved -> TextTertiary
+                                    isRecording -> ObsidianBg
+                                    else -> TextPrimary
+                                },
+                                modifier = Modifier.size(21.dp),
+                            )
+                        }
+
+                        // Customizable Quick Like emoji button at far right edge (long-press to change emoji)
+                        val quickEnabled = isApproved && !isRecording
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (quickEnabled) palette.accent.copy(alpha = 0.22f) else Color(0x0DFFFFFF),
+                                )
+                                .border(
+                                    width = 0.8.dp,
+                                    color = if (quickEnabled) palette.accent.copy(alpha = 0.55f) else GlassHairline,
+                                    shape = CircleShape,
+                                )
+                                .combinedClickable(
+                                    enabled = quickEnabled,
+                                    onClick = {
+                                        onSendTextWithReply(quickLikeEmoji, replyTarget)
+                                        replyTarget = null
+                                    },
+                                    onLongClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        showQuickEmojiPicker = true
+                                    },
+                                )
+                                .testTag("chat_quick_like_button"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = quickLikeEmoji,
+                                fontSize = 22.sp,
+                                modifier = Modifier.alpha(if (quickEnabled) 1f else 0.4f),
+                            )
+                        }
                     }
                 }
             }
         }
     }
 
-    // Per-chat theme picker sheet
+    // Per-chat theme & custom wallpaper picker sheet
     if (showThemeSheet) {
         ModalBottomSheet(
             onDismissRequest = { showThemeSheet = false },
@@ -1212,17 +1316,104 @@ fun ChatScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("Chat Theme", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                Text("Chat Theme & Wallpaper", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
                 Text(
                     "Stored independently for ${chat.peerName}.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                 )
+                Spacer(modifier = Modifier.height(4.dp))
+
+                // Custom Photo Wallpaper controls (auto-cropped/zoomed to prevent stretching)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(palette.accent.copy(alpha = 0.14f))
+                        .border(0.8.dp, palette.accent.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                        .clickable {
+                            wallpaperPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                            )
+                        }
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                        .testTag("pick_chat_wallpaper_button"),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Image,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(24.dp),
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (wallpaperUri.isNullOrBlank()) "Choose Photo Wallpaper" else "Change Photo Wallpaper",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = TextPrimary,
+                        )
+                        Text(
+                            text = "Zooms cleanly to fit with zero stretching",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary,
+                        )
+                    }
+                    if (!wallpaperUri.isNullOrBlank()) {
+                        AsyncImage(
+                            model = wallpaperUri,
+                            contentDescription = "Current wallpaper",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .border(0.8.dp, GlassHairline, RoundedCornerShape(10.dp)),
+                        )
+                    }
+                }
+
+                if (!wallpaperUri.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(StatusDanger.copy(alpha = 0.12f))
+                            .border(0.7.dp, StatusDanger.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                            .clickable {
+                                onClearWallpaper()
+                                showThemeSheet = false
+                            }
+                            .padding(horizontal = 14.dp, vertical = 11.dp)
+                            .testTag("remove_chat_wallpaper_button"),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = null,
+                            tint = StatusDanger,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = "Remove Wallpaper Photo",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = StatusDanger,
+                        )
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "COLOR THEMES",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextTertiary,
+                )
+
                 ChatThemes.all.forEach { option ->
                     val selected = option.id == chat.themeId
                     Row(
@@ -1365,6 +1556,20 @@ fun ChatScreen(
             onPickEmoji = { emoji ->
                 onToggleReaction(target.messageId, emoji)
                 fullEmojiTargetMessage = null
+            },
+        )
+    }
+
+    // Customizable Quick Like emoji picker (opened by long-pressing the far-right quick emoji button)
+    if (showQuickEmojiPicker) {
+        FullEmojiPickerDialog(
+            currentReaction = quickLikeEmoji,
+            accentColor = palette.accent,
+            title = "Customize Quick Button",
+            onDismiss = { showQuickEmojiPicker = false },
+            onPickEmoji = { emoji ->
+                onSetQuickLikeEmoji(emoji)
+                showQuickEmojiPicker = false
             },
         )
     }

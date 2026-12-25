@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -34,6 +35,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Forward
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.rounded.Add
@@ -41,6 +43,8 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -132,6 +136,12 @@ fun MessageActionDialog(
                     .padding(horizontal = 24.dp)
                     .clickable(enabled = false, onClick = {}),
             ) {
+                // Highlighted preview of the exact message being acted on
+                SelectedMessagePreviewCard(
+                    message = message,
+                    accentColor = accentColor,
+                )
+
                 // Quick 5 emojis + '+' button bar
                 Row(
                     modifier = Modifier
@@ -248,9 +258,126 @@ private fun ActionDialogRow(
 }
 
 @Composable
+private fun SelectedMessagePreviewCard(
+    message: MessageEntity,
+    accentColor: Color,
+) {
+    GlassCard(
+        shape = RoundedCornerShape(20.dp),
+        borderColor = accentColor.copy(alpha = 0.45f),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+        modifier = Modifier
+            .widthIn(min = 180.dp, max = 290.dp)
+            .testTag("selected_message_preview"),
+    ) {
+        Text(
+            text = if (message.isOutgoing) "Your message" else "Selected message",
+            style = MaterialTheme.typography.labelSmall,
+            color = accentColor,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        when (message.type) {
+            MessageType.IMAGE -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (!message.mediaUri.isNullOrBlank()) {
+                        AsyncImage(
+                            model = message.mediaUri,
+                            contentDescription = message.mediaName ?: "Photo preview",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(54.dp)
+                                .clip(RoundedCornerShape(10.dp)),
+                        )
+                    } else {
+                        Icon(Icons.Rounded.Image, null, tint = accentColor, modifier = Modifier.size(30.dp))
+                    }
+                    Text(
+                        text = message.mediaName ?: "Photo",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            MessageType.VIDEO -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, null, tint = accentColor, modifier = Modifier.size(22.dp))
+                    Text(
+                        text = message.mediaName ?: "Video",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            MessageType.FILE -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.InsertDriveFile,
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                        text = message.mediaName ?: "File",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            MessageType.VOICE -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.Rounded.Mic, null, tint = accentColor, modifier = Modifier.size(20.dp))
+                    Text(
+                        text = "Voice note • ${com.example.util.MediaHelper.formatDuration(message.audioDurationSec)}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextPrimary,
+                    )
+                }
+            }
+
+            else -> {
+                Text(
+                    text = message.textContent,
+                    style = if (message.isJumboEmoji) {
+                        MaterialTheme.typography.headlineLarge
+                    } else {
+                        MaterialTheme.typography.bodyMedium
+                    },
+                    color = TextPrimary,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun FullEmojiPickerDialog(
     currentReaction: String,
     accentColor: Color,
+    title: String = "Choose Reaction",
     onDismiss: () -> Unit,
     onPickEmoji: (String) -> Unit,
 ) {
@@ -281,7 +408,7 @@ fun FullEmojiPickerDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Choose Reaction",
+                        text = title,
                         style = MaterialTheme.typography.titleMedium,
                         color = TextPrimary,
                         modifier = Modifier.weight(1f),

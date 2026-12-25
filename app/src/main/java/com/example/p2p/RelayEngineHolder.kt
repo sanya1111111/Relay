@@ -2,6 +2,7 @@ package com.example.p2p
 
 import android.content.Context
 import com.example.crypto.E2eeCryptoManager
+import com.example.data.ChatPrefsStore
 import com.example.data.ConnectionRequestStore
 import com.example.data.MessageMetaStore
 import com.example.data.RelayRepository
@@ -50,10 +51,16 @@ object RelayEngineHolder {
     private var messageMetaStoreInstance: MessageMetaStore? = null
 
     @Volatile
+    private var chatPrefsStoreInstance: ChatPrefsStore? = null
+
+    @Volatile
     var isAppInForeground: Boolean = false
 
     @Volatile
     var isRequestsTabVisible: Boolean = false
+
+    @Volatile
+    var activeIncomingCallId: String? = null
 
     @Volatile
     var openChatIdFromNotification: MutableStateFlow<String?> = MutableStateFlow(null)
@@ -93,6 +100,13 @@ object RelayEngineHolder {
         val appCtx = context.applicationContext
         return messageMetaStoreInstance ?: synchronized(this) {
             messageMetaStoreInstance ?: MessageMetaStore(appCtx).also { messageMetaStoreInstance = it }
+        }
+    }
+
+    fun getChatPrefsStore(context: Context): ChatPrefsStore {
+        val appCtx = context.applicationContext
+        return chatPrefsStoreInstance ?: synchronized(this) {
+            chatPrefsStoreInstance ?: ChatPrefsStore(appCtx).also { chatPrefsStoreInstance = it }
         }
     }
 

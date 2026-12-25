@@ -68,6 +68,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.ChatPrefsStore
 import com.example.data.ConnectionRequestItem
 import com.example.p2p.RelayEngineHolder
 import com.example.p2p.RelayMeshService
@@ -115,6 +116,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         RelayEngineHolder.isAppInForeground = true
+        RelayMeshService.cancelActiveAlertsOnForeground(this)
     }
 
     override fun onStop() {
@@ -124,6 +126,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        RelayEngineHolder.isAppInForeground = true
+        RelayMeshService.cancelActiveAlertsOnForeground(this)
         // Re-check Wi-Fi, Location, and runtime permissions cleanly whenever returning from Settings
         viewModel.refreshEnvironment()
     }
@@ -160,6 +164,9 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
     val connectionRequests by viewModel.connectionRequests.collectAsStateWithLifecycle()
     val pendingRequestCount by viewModel.pendingRequestCount.collectAsStateWithLifecycle()
     val transferProgress by viewModel.transferProgress.collectAsStateWithLifecycle()
+    val blockedPeerKeys by viewModel.blockedPeerKeys.collectAsStateWithLifecycle()
+    val chatWallpapers by viewModel.chatWallpapers.collectAsStateWithLifecycle()
+    val quickLikeEmojis by viewModel.quickLikeEmojis.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val localFingerprint = remember { viewModel.getLocalFingerprint() }
@@ -200,6 +207,10 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
         }
     }
 
+    LaunchedEffect(openChat?.chatId) {
+        openChat?.chatId?.let { RelayMeshService.cancelMessageNotification(context, it) }
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         when {
             !loadedProfile.onboardingCompleted -> {
@@ -229,6 +240,9 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                 val peerConnected = remember(chat, p2pState) { viewModel.isChatPeerConnected(chat) }
                 val peerConnecting = remember(chat, p2pState) { viewModel.isChatPeerConnecting(chat) }
                 val approvalStatus = remember(chat, connectionRequests) { viewModel.getChatApprovalStatus(chat) }
+                val peerBlocked = remember(chat, blockedPeerKeys) { viewModel.isChatBlocked(chat) }
+                val wallpaperUri = chatWallpapers[chat.chatId]
+                val quickLikeEmoji = quickLikeEmojis[chat.chatId] ?: ChatPrefsStore.DEFAULT_LIKE_EMOJI
                 val peerTyping = chat.peerId in typingPeerIds
                 val peerActivity = peerActivities[chat.peerId]
                 val forwardTargets = remember(chats, chat.chatId) {
@@ -247,6 +261,13 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                     localNodeId = loadedProfile.nodeId,
                     transferProgress = transferProgress,
                     approvalStatus = approvalStatus,
+                    wallpaperUri = wallpaperUri,
+                    quickLikeEmoji = quickLikeEmoji,
+                    isPeerBlocked = peerBlocked,
+                    onToggleBlock = { viewModel.toggleBlockChat(chat) },
+                    onPickWallpaper = { uri -> viewModel.setChatWallpaper(chat.chatId, uri) },
+                    onClearWallpaper = { viewModel.clearChatWallpaper(chat.chatId) },
+                    onSetQuickLikeEmoji = { emoji -> viewModel.setQuickLikeEmoji(chat.chatId, emoji) },
                     onAcceptRequest = { viewModel.acceptChatRequest(chat) },
                     onRejectRequest = { viewModel.rejectChatRequest(chat) },
                     onSendRequest = {
@@ -332,6 +353,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                                         p2pState = p2pState,
                                         typingPeerIds = typingPeerIds,
                                         peerActivities = peerActivities,
+                                        blockedPeerKeys = blockedPeerKeys,
                                         localFingerprint = localFingerprint,
                                         viewModel = viewModel,
                                     )
@@ -398,6 +420,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                                         p2pState = p2pState,
                                         typingPeerIds = typingPeerIds,
                                         peerActivities = peerActivities,
+                                        blockedPeerKeys = blockedPeerKeys,
                                         localFingerprint = localFingerprint,
                                         viewModel = viewModel,
                                     )
@@ -433,6 +456,7 @@ private fun MainTabContent(
     p2pState: com.example.p2p.P2pEngineState,
     typingPeerIds: Set<String>,
     peerActivities: Map<String, String>,
+    blockedPeerKeys: Set<String>,
     localFingerprint: String,
     viewModel: RelayViewModel,
 ) {
@@ -456,6 +480,11 @@ private fun MainTabContent(
                 onOpenDiscover = { viewModel.selectTab(MainTab.REQUESTS) },
                 typingPeerIds = typingPeerIds,
                 peerActivities = peerActivities,
+                blockedPeerKeys = blockedPeerKeys,
+                onToggleBlockChat = { viewModel.toggleBlockChat(it) },
+                onEnableLockChat = { chatId, pin, bio -> viewModel.enableChatLock(chatId, pin, bio) },
+                onDisableLockChat = { chatId -> viewModel.disableChatLock(chatId) },
+                onDeleteChat = { chatId -> viewModel.deleteChat(chatId) },
             )
 
             MainTab.REQUESTS -> RequestsScreen(
