@@ -1,0 +1,376 @@
+package com.example
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.Radar
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.rounded.ChatBubble
+import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.MainTab
+import com.example.ui.RelayViewModel
+import com.example.ui.components.ObsidianGlassBackground
+import com.example.ui.screens.CallOverlayScreen
+import com.example.ui.screens.ChatScreen
+import com.example.ui.screens.ChatsListScreen
+import com.example.ui.screens.DiscoverScreen
+import com.example.ui.screens.OnboardingScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.theme.AccentIce
+import com.example.ui.theme.GlassHairline
+import com.example.ui.theme.GlassSurface
+import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.RelayTheme
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: RelayViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
+        setContent {
+            RelayTheme {
+                RelayAppRoot(viewModel = viewModel)
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Re-check Wi-Fi, Location, and runtime permissions cleanly whenever returning from Settings
+        viewModel.refreshEnvironment()
+    }
+}
+
+@Composable
+private fun RelayAppRoot(viewModel: RelayViewModel) {
+    val profile by viewModel.profile.collectAsStateWithLifecycle()
+    val chats by viewModel.chats.collectAsStateWithLifecycle()
+    val gate by viewModel.environmentGate.collectAsStateWithLifecycle()
+    val p2pState by viewModel.p2pState.collectAsStateWithLifecycle()
+    val currentTab by viewModel.currentTab.collectAsStateWithLifecycle()
+    val openChat by viewModel.openChat.collectAsStateWithLifecycle()
+    val openChatMessages by viewModel.openChatMessages.collectAsStateWithLifecycle()
+    val unlockedChatIds by viewModel.unlockedChatIds.collectAsStateWithLifecycle()
+    val activeCall by viewModel.activeCall.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    val localFingerprint = remember { viewModel.getLocalFingerprint() }
+
+    LaunchedEffect(Unit) {
+        viewModel.toastMessage.collect { msg ->
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    // Loading state while DataStore resolves initial profile
+    val loadedProfile = profile
+    if (loadedProfile == null) {
+        ObsidianGlassBackground {
+            Box(modifier = Modifier.fillMaxSize())
+        }
+        return
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        when {
+            !loadedProfile.onboardingCompleted -> {
+                OnboardingScreen(
+                    onComplete = { name, bio, avatar ->
+                        viewModel.completeOnboarding(name, bio, avatar)
+                    },
+                )
+            }
+
+            activeCall != null -> {
+                val call = activeCall!!
+                CallOverlayScreen(
+                    call = call,
+                    onEndCall = { viewModel.endCall() },
+                )
+            }
+
+            openChat != null -> {
+                val chat = openChat!!
+                ChatScreen(
+                    chat = chat,
+                    messages = openChatMessages,
+                    isUnlocked = chat.chatId in unlockedChatIds,
+                    onBack = { viewModel.closeChat() },
+                    onVerifyPin = { pin -> viewModel.unlockChatWithPin(chat, pin) },
+                    onBiometricUnlocked = { viewModel.unlockChatBiometric(chat.chatId) },
+                    onSendText = { viewModel.sendText(it) },
+                    onSendImage = { viewModel.sendPickedImage(it) },
+                    onSendFile = { viewModel.sendPickedFile(it) },
+                    onSendVoiceNote = { uri, name, dur -> viewModel.sendVoiceNote(uri, name, dur) },
+                    onStartCall = { isVideo -> viewModel.startCall(chat, isVideo) },
+                    onSelectTheme = { themeId -> viewModel.setChatTheme(chat.chatId, themeId) },
+                    onEnableLock = { pin, bio -> viewModel.enableChatLock(chat.chatId, pin, bio) },
+                    onDisableLock = { viewModel.disableChatLock(chat.chatId) },
+                    onDeleteChat = { viewModel.deleteChat(chat.chatId) },
+                    onNotify = { viewModel.showMessage(it) },
+                )
+            }
+
+            else -> {
+                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                    val useRail = maxWidth >= 600.dp
+
+                    ObsidianGlassBackground {
+                        if (useRail) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .statusBarsPadding()
+                                    .navigationBarsPadding(),
+                            ) {
+                                NavigationRail(
+                                    containerColor = GlassSurface.copy(alpha = 0.72f),
+                                    contentColor = TextPrimary,
+                                    modifier = Modifier.fillMaxHeight(),
+                                ) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                    MainTab.entries.forEach { tab ->
+                                        val selected = tab == currentTab
+                                        NavigationRailItem(
+                                            selected = selected,
+                                            onClick = { viewModel.selectTab(tab) },
+                                            icon = { TabIcon(tab, selected) },
+                                            label = { Text(tabLabel(tab)) },
+                                            colors = NavigationRailItemDefaults.colors(
+                                                selectedIconColor = ObsidianBg,
+                                                selectedTextColor = TextPrimary,
+                                                indicatorColor = AccentIce,
+                                                unselectedIconColor = TextSecondary,
+                                                unselectedTextColor = TextSecondary,
+                                            ),
+                                            modifier = Modifier.testTag("nav_${tab.name.lowercase()}"),
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+
+                                Box(modifier = Modifier.weight(1f)) {
+                                    MainTabContent(
+                                        currentTab = currentTab,
+                                        profile = loadedProfile,
+                                        chats = chats,
+                                        searchQuery = searchQuery,
+                                        gate = gate,
+                                        p2pState = p2pState,
+                                        localFingerprint = localFingerprint,
+                                        viewModel = viewModel,
+                                    )
+                                }
+                            }
+                        } else {
+                            Scaffold(
+                                containerColor = Color.Transparent,
+                                snackbarHost = { SnackbarHost(snackbarHostState) },
+                                bottomBar = {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .navigationBarsPadding()
+                                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                                    ) {
+                                        NavigationBar(
+                                            containerColor = GlassSurface.copy(alpha = 0.88f),
+                                            tonalElevation = 0.dp,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(26.dp))
+                                                .border(0.75.dp, GlassHairline, RoundedCornerShape(26.dp)),
+                                        ) {
+                                            MainTab.entries.forEach { tab ->
+                                                val selected = tab == currentTab
+                                                NavigationBarItem(
+                                                    selected = selected,
+                                                    onClick = { viewModel.selectTab(tab) },
+                                                    icon = { TabIcon(tab, selected) },
+                                                    label = {
+                                                        Text(
+                                                            text = tabLabel(tab),
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                        )
+                                                    },
+                                                    colors = NavigationBarItemDefaults.colors(
+                                                        selectedIconColor = ObsidianBg,
+                                                        selectedTextColor = TextPrimary,
+                                                        indicatorColor = AccentIce,
+                                                        unselectedIconColor = TextSecondary,
+                                                        unselectedTextColor = TextSecondary,
+                                                    ),
+                                                    modifier = Modifier.testTag("nav_${tab.name.lowercase()}"),
+                                                )
+                                            }
+                                        }
+                                    }
+                                },
+                            ) { innerPadding ->
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .statusBarsPadding()
+                                        .padding(top = innerPadding.calculateTopPadding()),
+                                ) {
+                                    MainTabContent(
+                                        currentTab = currentTab,
+                                        profile = loadedProfile,
+                                        chats = chats,
+                                        searchQuery = searchQuery,
+                                        gate = gate,
+                                        p2pState = p2pState,
+                                        localFingerprint = localFingerprint,
+                                        viewModel = viewModel,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Global snackbar for onboarding/chat/call screens
+        if (openChat != null || !loadedProfile.onboardingCompleted || activeCall != null) {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 80.dp, start = 16.dp, end = 16.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun MainTabContent(
+    currentTab: MainTab,
+    profile: com.example.data.prefs.LocalProfile,
+    chats: List<com.example.data.db.ChatThreadEntity>,
+    searchQuery: String,
+    gate: com.example.p2p.EnvironmentGateState,
+    p2pState: com.example.p2p.P2pEngineState,
+    localFingerprint: String,
+    viewModel: RelayViewModel,
+) {
+    AnimatedContent(
+        targetState = currentTab,
+        transitionSpec = { fadeIn() togetherWith fadeOut() },
+        label = "main_tab_transition",
+    ) { tab ->
+        when (tab) {
+            MainTab.CHATS -> ChatsListScreen(
+                profile = profile,
+                chats = chats,
+                searchQuery = searchQuery,
+                gate = gate,
+                p2pState = p2pState,
+                onSearchChange = { viewModel.updateSearchQuery(it) },
+                onOpenChat = { viewModel.openChat(it) },
+                onOpenDiscover = { viewModel.selectTab(MainTab.DISCOVER) },
+                onOpenSelfNotes = { viewModel.openSelfNotes() },
+                onNotify = { viewModel.showMessage(it) },
+            )
+
+            MainTab.DISCOVER -> DiscoverScreen(
+                gate = gate,
+                p2pState = p2pState,
+                relayEnabled = profile.relayServiceEnabled,
+                onRefreshEnvironment = { viewModel.refreshEnvironment() },
+                onFindPeers = { viewModel.discoverPeers() },
+                onConnectPeer = { viewModel.connectToPeer(it) },
+                onOpenPeerChat = { viewModel.openPeerChat(it) },
+                onDisconnect = { viewModel.p2pEngine.disconnect() },
+                onToggleRelay = { viewModel.setRelayServiceEnabled(it) },
+                onNotify = { viewModel.showMessage(it) },
+            )
+
+            MainTab.SETTINGS -> SettingsScreen(
+                profile = profile,
+                localFingerprint = localFingerprint,
+                onUpdateProfile = { name, bio, avatar, keep ->
+                    viewModel.updateProfile(name, bio, avatar, keep)
+                },
+                onExportBackup = { viewModel.exportBackup(it) },
+                onImportBackup = { viewModel.importBackup(it) },
+                onNotify = { viewModel.showMessage(it) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun TabIcon(tab: MainTab, selected: Boolean) {
+    val icon = when (tab) {
+        MainTab.CHATS -> if (selected) Icons.Rounded.ChatBubble else Icons.Outlined.ChatBubbleOutline
+        MainTab.DISCOVER -> if (selected) Icons.Rounded.Radar else Icons.Outlined.Radar
+        MainTab.SETTINGS -> if (selected) Icons.Rounded.Settings else Icons.Outlined.Settings
+    }
+    Icon(imageVector = icon, contentDescription = tabLabel(tab), modifier = Modifier.size(22.dp))
+}
+
+private fun tabLabel(tab: MainTab): String = when (tab) {
+    MainTab.CHATS -> "Chats"
+    MainTab.DISCOVER -> "Discover"
+    MainTab.SETTINGS -> "Settings"
+}

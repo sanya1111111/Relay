@@ -1,0 +1,30 @@
+<resources>
+    <string name="app_name">Relay</string>
+    <string name="cd_back">Back</string>
+    <string name="cd_close">Close</string>
+    <string name="cd_send">Send message</string>
+    <string name="cd_attach">Attach media or file</string>
+    <string name="cd_record_voice">Record voice note</string>
+    <string name="cd_stop_voice">Stop recording</string>
+    <string name="cd_audio_call">Start audio call</string>
+    <string name="cd_video_call">Start video call</string>
+    <string name="cd_chat_menu">Chat options</string>
+    <string name="cd_pick_photo">Choose profile photo</string>
+    <string name="cd_search">Search conversations</string>
+    <string name="cd_new_note">New loopback note</string>
+    <string name="cd_discover">Discover peers</string>
+    <string name="cd_settings">Settings</string>
+    <string name="cd_chats">Chats</string>
+    <string name="cd_lock_badge">Locked chat</string>
+    <string name="cd_e2ee_badge">End-to-end encrypted</string>
+    <string name="cd_play_audio">Play voice note</string>
+    <string name="cd_pause_audio">Pause voice note</string>
+    <string name="notif_channel_name">Relay Mesh Background Link</string>
+    <string name="notif_channel_desc">Keeps Wi-Fi Direct peer links active until you swipe the app away from Recents or tap Disconnect.</string>
+    <string name="notif_connected_title">Relay P2P Connected</string>
+    <string name="notif_standby_title">Relay Listening in Background</string>
+    <string name="notif_action_disconnect">Disconnect</string>
+    <string name="developer_contact_title">Contact Developer</string>
+    <string name="developer_contact_subtitle">ডেভেলপারের সাথে যোগাযোগ করুন • Facebook</string>
+    <string name="developer_contact_url">https://www.facebook.com/SanyKhondoker</string>
+</resources>

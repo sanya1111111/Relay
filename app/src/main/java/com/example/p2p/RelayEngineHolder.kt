@@ -1,0 +1,61 @@
+package com.example.p2p
+
+import android.content.Context
+import com.example.crypto.E2eeCryptoManager
+import com.example.data.RelayRepository
+import com.example.data.db.AppDatabase
+import com.example.data.prefs.LocalProfileStore
+
+/**
+ * Application-scoped holder ensuring the ViewModel and [RelayMeshService] share the exact same
+ * live [WifiDirectRelayEngine], TCP socket server, and Room-backed [RelayRepository].
+ * This keeps peer connections alive when the Activity goes to background or is recreated.
+ */
+object RelayEngineHolder {
+
+    @Volatile
+    private var engineInstance: WifiDirectRelayEngine? = null
+
+    @Volatile
+    private var repositoryInstance: RelayRepository? = null
+
+    @Volatile
+    private var profileStoreInstance: LocalProfileStore? = null
+
+    @Volatile
+    private var cryptoInstance: E2eeCryptoManager? = null
+
+    fun getEngine(context: Context): WifiDirectRelayEngine {
+        val appCtx = context.applicationContext
+        return engineInstance ?: synchronized(this) {
+            engineInstance ?: WifiDirectRelayEngine(appCtx).also { engineInstance = it }
+        }
+    }
+
+    fun getProfileStore(context: Context): LocalProfileStore {
+        val appCtx = context.applicationContext
+        return profileStoreInstance ?: synchronized(this) {
+            profileStoreInstance ?: LocalProfileStore(appCtx).also { profileStoreInstance = it }
+        }
+    }
+
+    fun getCrypto(context: Context): E2eeCryptoManager {
+        val appCtx = context.applicationContext
+        return cryptoInstance ?: synchronized(this) {
+            cryptoInstance ?: E2eeCryptoManager(appCtx).also { cryptoInstance = it }
+        }
+    }
+
+    fun getRepository(context: Context): RelayRepository {
+        val appCtx = context.applicationContext
+        return repositoryInstance ?: synchronized(this) {
+            repositoryInstance ?: RelayRepository(
+                context = appCtx,
+                dao = AppDatabase.getInstance(appCtx).relayDao(),
+                profileStore = getProfileStore(appCtx),
+                crypto = getCrypto(appCtx),
+                p2pEngine = getEngine(appCtx),
+            ).also { repositoryInstance = it }
+        }
+    }
+}

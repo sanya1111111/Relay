@@ -1,0 +1,1070 @@
+package com.example.ui.screens
+
+import android.Manifest
+import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import com.example.R
+import com.example.data.db.ChatThreadEntity
+import com.example.data.db.DeliveryState
+import com.example.data.db.LinkType
+import com.example.data.db.MessageEntity
+import com.example.data.db.MessageType
+import com.example.p2p.EnvironmentMonitor
+import com.example.ui.components.GlassCard
+import com.example.ui.components.MonogramAvatar
+import com.example.ui.components.ObsidianGlassBackground
+import com.example.ui.components.StatusPill
+import com.example.ui.theme.ChatThemePalette
+import com.example.ui.theme.ChatThemes
+import com.example.ui.theme.GlassHairline
+import com.example.ui.theme.GlassSurface
+import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.StatusDanger
+import com.example.ui.theme.StatusReady
+import com.example.ui.theme.StatusWarning
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.TextTertiary
+import com.example.util.EmojiUtils
+import com.example.util.MediaHelper
+import com.example.util.VoiceNotePlayer
+import com.example.util.VoiceNoteRecorder
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ChatScreen(
+    chat: ChatThreadEntity,
+    messages: List<MessageEntity>,
+    isUnlocked: Boolean,
+    onBack: () -> Unit,
+    onVerifyPin: (String) -> Boolean,
+    onBiometricUnlocked: () -> Unit,
+    onSendText: (String) -> Unit,
+    onSendImage: (Uri) -> Unit,
+    onSendFile: (Uri) -> Unit,
+    onSendVoiceNote: (String, String, Int) -> Unit,
+    onStartCall: (isVideo: Boolean) -> Unit,
+    onSelectTheme: (String) -> Unit,
+    onEnableLock: (pin: String, biometric: Boolean) -> Unit,
+    onDisableLock: () -> Unit,
+    onDeleteChat: () -> Unit,
+    onNotify: (String) -> Unit,
+) {
+    BackHandler(onBack = onBack)
+
+    val palette = ChatThemes.byId(chat.themeId)
+
+    if (chat.lockEnabled && !isUnlocked) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+        ) {
+            ChatLockOverlay(
+                chatName = chat.peerName,
+                palette = palette,
+                biometricEnabled = chat.biometricEnabled,
+                onVerifyPin = onVerifyPin,
+                onBiometricSuccess = onBiometricUnlocked,
+                onBack = onBack,
+            )
+        }
+        return
+    }
+
+    val context = LocalContext.current
+    val listState = rememberLazyListState()
+    var composerText by remember { mutableStateOf("") }
+    var showMenu by remember { mutableStateOf(false) }
+    var showAttachBar by remember { mutableStateOf(false) }
+    var showThemeSheet by remember { mutableStateOf(false) }
+    var showLockDialog by remember { mutableStateOf(false) }
+    var showSafetyDialog by remember { mutableStateOf(false) }
+
+    val voiceRecorder = remember { VoiceNoteRecorder(context) }
+    val voicePlayer = remember { VoiceNotePlayer() }
+    var isRecording by remember { mutableStateOf(false) }
+    var playingMessageId by remember { mutableStateOf<String?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            voiceRecorder.stopAndDiscard()
+            voicePlayer.stop()
+        }
+    }
+
+    val imagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) {
+            onSendImage(uri)
+            showAttachBar = false
+        }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            onSendFile(uri)
+            showAttachBar = false
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            voiceRecorder.start()
+                .onSuccess { isRecording = true }
+                .onFailure { onNotify("Microphone unavailable on this device.") }
+        } else {
+            onNotify("Microphone permission is required for voice notes.")
+        }
+    }
+
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
+        }
+    }
+
+    val quickEmojis = remember { listOf("👍", "🔥", "😂", "✨", "❤️", "🚀", "🌊") }
+    val emojiPreview = remember(composerText) { EmojiUtils.analyze(composerText) }
+
+    ObsidianGlassBackground(
+        baseColor = palette.backgroundBase,
+        glowColor = palette.ambientGlow,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding(),
+        ) {
+            // Top glass bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.backgroundBase.copy(alpha = 0.72f))
+                    .border(0.5.dp, GlassHairline)
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier.testTag("chat_back_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = stringResource(R.string.cd_back),
+                        tint = TextPrimary,
+                    )
+                }
+
+                MonogramAvatar(
+                    name = chat.peerName,
+                    avatarUri = chat.peerAvatarUri,
+                    size = 38.dp,
+                    accentColor = palette.accent,
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable { showSafetyDialog = true },
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = chat.peerName,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (chat.lockEnabled) {
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = stringResource(R.string.cd_lock_badge),
+                                tint = StatusWarning,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        }
+                    }
+                    val subtitle = when (chat.linkType) {
+                        LinkType.SELF -> "E2EE loopback • On-device"
+                        LinkType.RELAY -> "Relayed • ${chat.hopCount} hops • No live video"
+                        else -> "Direct Wi-Fi P2P • 1 hop • E2EE"
+                    }
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.accent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                IconButton(
+                    onClick = { onStartCall(false) },
+                    modifier = Modifier.testTag("chat_audio_call_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Call,
+                        contentDescription = stringResource(R.string.cd_audio_call),
+                        tint = TextPrimary,
+                        modifier = Modifier.size(21.dp),
+                    )
+                }
+
+                IconButton(
+                    onClick = { onStartCall(true) },
+                    modifier = Modifier.testTag("chat_video_call_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Videocam,
+                        contentDescription = stringResource(R.string.cd_video_call),
+                        tint = if (chat.hopCount > 1) TextTertiary else TextPrimary,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+
+                Box {
+                    IconButton(
+                        onClick = { showMenu = true },
+                        modifier = Modifier.testTag("chat_options_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.MoreVert,
+                            contentDescription = stringResource(R.string.cd_chat_menu),
+                            tint = TextPrimary,
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = showMenu,
+                        onDismissRequest = { showMenu = false },
+                        containerColor = GlassSurface,
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Chat Theme", color = TextPrimary) },
+                            leadingIcon = { Icon(Icons.Rounded.Palette, null, tint = palette.accent) },
+                            onClick = {
+                                showMenu = false
+                                showThemeSheet = true
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (chat.lockEnabled) "Manage Lock" else "Lock Chat (PIN / Bio)",
+                                    color = TextPrimary,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    if (chat.lockEnabled) Icons.Rounded.LockOpen else Icons.Rounded.Lock,
+                                    null,
+                                    tint = StatusWarning,
+                                )
+                            },
+                            onClick = {
+                                showMenu = false
+                                showLockDialog = true
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Safety Number & E2EE", color = TextPrimary) },
+                            leadingIcon = { Icon(Icons.Rounded.Shield, null, tint = StatusReady) },
+                            onClick = {
+                                showMenu = false
+                                showSafetyDialog = true
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Delete Chat", color = StatusDanger) },
+                            leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = StatusDanger) },
+                            onClick = {
+                                showMenu = false
+                                onDeleteChat()
+                            },
+                        )
+                    }
+                }
+            }
+
+            // Messages list — zero blur inside items for locked 60/120fps scrolling
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                items(items = messages, key = { it.messageId }) { msg ->
+                    MessageBubbleRow(
+                        message = msg,
+                        palette = palette,
+                        isPlayingVoice = playingMessageId == msg.messageId,
+                        onTogglePlayVoice = {
+                            val uri = msg.mediaUri ?: return@MessageBubbleRow
+                            val nowPlaying = voicePlayer.toggle(msg.messageId, uri) {
+                                playingMessageId = null
+                            }
+                            playingMessageId = if (nowPlaying) msg.messageId else null
+                        },
+                    )
+                }
+            }
+
+            // Expandable Attach / Quick Jumbo Emoji Bar
+            AnimatedVisibility(visible = showAttachBar) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.backgroundBase.copy(alpha = 0.92f))
+                        .border(0.5.dp, GlassHairline)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        AttachChip(
+                            icon = Icons.Rounded.Image,
+                            label = "Photo",
+                            tint = palette.accent,
+                            onClick = {
+                                imagePicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                )
+                            },
+                        )
+                        AttachChip(
+                            icon = Icons.AutoMirrored.Rounded.InsertDriveFile,
+                            label = "File",
+                            tint = palette.accent,
+                            onClick = { filePicker.launch(arrayOf("*/*")) },
+                        )
+                        AttachChip(
+                            icon = Icons.Rounded.Palette,
+                            label = "Theme",
+                            tint = palette.accent,
+                            onClick = {
+                                showAttachBar = false
+                                showThemeSheet = true
+                            },
+                        )
+                    }
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(quickEmojis) { emoji ->
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0x14FFFFFF))
+                                    .border(0.6.dp, GlassHairline, RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        onSendText(emoji)
+                                        showAttachBar = false
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(text = emoji, fontSize = 22.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Subtle jumbo emoji live hint when user types 1-5 vs >5 emojis
+            if (emojiPreview.count > 0) {
+                Text(
+                    text = if (emojiPreview.isJumbo) {
+                        "Jumbo emoji (${emojiPreview.count}/5)"
+                    } else {
+                        "Standard text (${emojiPreview.count} emojis — jumbo applies to 1–5)"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (emojiPreview.isJumbo) palette.accent else TextTertiary,
+                    modifier = Modifier.padding(start = 18.dp, bottom = 4.dp),
+                )
+            }
+
+            // Composer bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.backgroundBase.copy(alpha = 0.86f))
+                    .border(0.5.dp, GlassHairline)
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                IconButton(
+                    onClick = { showAttachBar = !showAttachBar },
+                    modifier = Modifier.testTag("chat_attach_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = stringResource(R.string.cd_attach),
+                        tint = palette.accent,
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(Color(0x16FFFFFF))
+                        .border(0.7.dp, GlassHairline, RoundedCornerShape(22.dp))
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                ) {
+                    if (isRecording) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Rounded.GraphicEq,
+                                contentDescription = null,
+                                tint = StatusDanger,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Recording voice note… tap stop to send",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = StatusDanger,
+                            )
+                        }
+                    } else {
+                        if (composerText.isEmpty()) {
+                            Text(
+                                text = "Encrypted message…",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = TextTertiary,
+                            )
+                        }
+                        BasicTextField(
+                            value = composerText,
+                            onValueChange = { composerText = it },
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = TextPrimary),
+                            cursorBrush = SolidColor(palette.accent),
+                            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                            maxLines = 4,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("chat_message_input"),
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(6.dp))
+
+                if (composerText.isNotBlank() && !isRecording) {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(palette.accent)
+                            .clickable {
+                                val text = composerText
+                                composerText = ""
+                                onSendText(text)
+                            }
+                            .testTag("chat_send_button"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Send,
+                            contentDescription = stringResource(R.string.cd_send),
+                            tint = ObsidianBg,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(if (isRecording) StatusDanger else Color(0x1EFFFFFF))
+                            .border(0.7.dp, GlassHairline, CircleShape)
+                            .clickable {
+                                if (isRecording) {
+                                    isRecording = false
+                                    val saved = voiceRecorder.stopAndSave()
+                                    if (saved != null) {
+                                        onSendVoiceNote(
+                                            saved.internalUri,
+                                            saved.displayName,
+                                            saved.sizeBytes.toInt().coerceAtLeast(1),
+                                        )
+                                    } else {
+                                        onNotify("Voice note was too short or failed to record.")
+                                    }
+                                } else {
+                                    if (EnvironmentMonitor.hasAudioPermission(context)) {
+                                        voiceRecorder.start()
+                                            .onSuccess { isRecording = true }
+                                            .onFailure { onNotify("Microphone unavailable on this device.") }
+                                    } else {
+                                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                }
+                            }
+                            .testTag("chat_mic_button"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = if (isRecording) Icons.Rounded.Stop else Icons.Rounded.Mic,
+                            contentDescription = stringResource(
+                                if (isRecording) R.string.cd_stop_voice else R.string.cd_record_voice,
+                            ),
+                            tint = if (isRecording) ObsidianBg else TextPrimary,
+                            modifier = Modifier.size(21.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Per-chat theme picker sheet
+    if (showThemeSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showThemeSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = GlassSurface,
+            contentColor = TextPrimary,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("Chat Theme", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                Text(
+                    "Stored independently for ${chat.peerName}.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary,
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                ChatThemes.all.forEach { option ->
+                    val selected = option.id == chat.themeId
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(if (selected) option.accent.copy(alpha = 0.14f) else Color(0x0DFFFFFF))
+                            .border(
+                                width = if (selected) 1.dp else 0.6.dp,
+                                color = if (selected) option.accent else GlassHairline,
+                                shape = RoundedCornerShape(16.dp),
+                            )
+                            .clickable {
+                                onSelectTheme(option.id)
+                                showThemeSheet = false
+                            }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(option.swatch)
+                                .border(1.dp, Color(0x44FFFFFF), CircleShape),
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(option.name, style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+                            Text(option.subtitle, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                        }
+                        if (selected) {
+                            Icon(Icons.Rounded.Check, null, tint = option.accent)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Per-chat lock dialog
+    if (showLockDialog) {
+        ChatLockConfigDialog(
+            isLocked = chat.lockEnabled,
+            initialBiometric = chat.biometricEnabled,
+            accentColor = palette.accent,
+            onDismiss = { showLockDialog = false },
+            onSave = { pin, bio ->
+                onEnableLock(pin, bio)
+                showLockDialog = false
+            },
+            onDisable = {
+                onDisableLock()
+                showLockDialog = false
+            },
+        )
+    }
+
+    // Safety number & relay privacy dialog
+    if (showSafetyDialog) {
+        AlertDialog(
+            onDismissRequest = { showSafetyDialog = false },
+            containerColor = GlassSurface,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary,
+            title = { Text("End-to-End Encryption") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Messages are sealed with ECDH P-256 + AES-256-GCM before leaving your device.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    GlassCard(contentPadding = PaddingValues(12.dp)) {
+                        Text(
+                            "SAFETY NUMBER",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextTertiary,
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            chat.safetyNumber.ifBlank { "Local identity key ready" },
+                            style = MaterialTheme.typography.titleMedium,
+                            color = palette.accent,
+                        )
+                    }
+                    Text(
+                        "Intermediate relay nodes only see routing headers (packet ID, recipient ID, hop TTL, timing) and forward ciphertext untouched. They cannot read message content, though basic metadata/traffic timing remains visible.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSafetyDialog = false }) {
+                    Text("Done", color = palette.accent)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun MessageBubbleRow(
+    message: MessageEntity,
+    palette: ChatThemePalette,
+    isPlayingVoice: Boolean,
+    onTogglePlayVoice: () -> Unit,
+) {
+    if (message.type == MessageType.SYSTEM) {
+        Box(
+            modifier = Modifier.fillMaxWidth(),
+            contentAlignment = Alignment.Center,
+        ) {
+            GlassCard(
+                shape = RoundedCornerShape(16.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                modifier = Modifier.widthIn(max = 310.dp),
+            ) {
+                Text(
+                    text = message.textContent,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary,
+                )
+            }
+        }
+        return
+    }
+
+    val isOut = message.isOutgoing
+    val align = if (isOut) Alignment.End else Alignment.Start
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = align,
+    ) {
+        when {
+            message.type == MessageType.TEXT && message.isJumboEmoji -> {
+                // Jumbo Emoji Rule: 1-5 emojis render large, frameless!
+                Text(
+                    text = message.textContent,
+                    fontSize = 46.sp,
+                    lineHeight = 54.sp,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+            }
+
+            message.type == MessageType.IMAGE && !message.mediaUri.isNullOrBlank() -> {
+                Box(
+                    modifier = Modifier
+                        .widthIn(max = 240.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .border(0.8.dp, if (isOut) palette.outgoingBorder else palette.incomingBorder, RoundedCornerShape(20.dp)),
+                ) {
+                    AsyncImage(
+                        model = message.mediaUri,
+                        contentDescription = message.mediaName ?: "Photo message",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(4f / 3f),
+                    )
+                }
+            }
+
+            message.type == MessageType.FILE -> {
+                GlassCard(
+                    shape = RoundedCornerShape(18.dp),
+                    borderColor = if (isOut) palette.outgoingBorder else palette.incomingBorder,
+                    fillTop = if (isOut) palette.outgoingBubble else palette.incomingBubble,
+                    fillBottom = if (isOut) palette.outgoingBubble.copy(alpha = 0.85f) else palette.incomingBubble,
+                    contentPadding = PaddingValues(12.dp),
+                    modifier = Modifier.widthIn(max = 250.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.accent.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.InsertDriveFile,
+                                contentDescription = null,
+                                tint = palette.accent,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = message.mediaName ?: "Attachment",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = MediaHelper.formatBytes(message.mediaSizeBytes),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary,
+                            )
+                        }
+                    }
+                }
+            }
+
+            message.type == MessageType.VOICE -> {
+                GlassCard(
+                    shape = RoundedCornerShape(18.dp),
+                    borderColor = if (isOut) palette.outgoingBorder else palette.incomingBorder,
+                    fillTop = if (isOut) palette.outgoingBubble else palette.incomingBubble,
+                    fillBottom = if (isOut) palette.outgoingBubble.copy(alpha = 0.85f) else palette.incomingBubble,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    onClick = onTogglePlayVoice,
+                    modifier = Modifier.widthIn(min = 180.dp, max = 240.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(palette.accent),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (isPlayingVoice) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = stringResource(
+                                    if (isPlayingVoice) R.string.cd_pause_audio else R.string.cd_play_audio,
+                                ),
+                                tint = ObsidianBg,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "Voice note",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TextPrimary,
+                            )
+                            Text(
+                                text = MediaHelper.formatDuration(message.audioDurationSec),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary,
+                            )
+                        }
+                    }
+                }
+            }
+
+            message.type == MessageType.CALL_AUDIO || message.type == MessageType.CALL_VIDEO -> {
+                StatusPill(
+                    label = message.textContent,
+                    tint = palette.accent,
+                    icon = if (message.type == MessageType.CALL_VIDEO) Icons.Rounded.Videocam else Icons.Rounded.Call,
+                )
+            }
+
+            else -> {
+                val bubbleShape = RoundedCornerShape(
+                    topStart = 20.dp,
+                    topEnd = 20.dp,
+                    bottomStart = if (isOut) 20.dp else 6.dp,
+                    bottomEnd = if (isOut) 6.dp else 20.dp,
+                )
+                Box(
+                    modifier = Modifier
+                        .widthIn(max = 285.dp)
+                        .clip(bubbleShape)
+                        .background(if (isOut) palette.outgoingBubble else palette.incomingBubble)
+                        .border(
+                            width = 0.75.dp,
+                            color = if (isOut) palette.outgoingBorder else palette.incomingBorder,
+                            shape = bubbleShape,
+                        )
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        text = message.textContent,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = if (isOut) palette.outgoingText else TextPrimary,
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(3.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(horizontal = 4.dp),
+        ) {
+            Text(
+                text = MediaHelper.formatTime(message.timestampMillis),
+                style = MaterialTheme.typography.labelSmall,
+                color = TextTertiary,
+            )
+            if (message.hopCount > 1) {
+                Text(
+                    text = "• ${message.hopCount}h",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.accent,
+                )
+            }
+            if (isOut) {
+                Icon(
+                    imageVector = Icons.Rounded.DoneAll,
+                    contentDescription = message.deliveryState,
+                    tint = when (message.deliveryState) {
+                        DeliveryState.DELIVERED -> StatusReady
+                        DeliveryState.RELAYED -> palette.accent
+                        else -> TextTertiary
+                    },
+                    modifier = Modifier.size(13.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AttachChip(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(tint.copy(alpha = 0.14f))
+            .border(0.7.dp, tint.copy(alpha = 0.3f), RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(imageVector = icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(text = label, style = MaterialTheme.typography.labelMedium, color = TextPrimary)
+    }
+}
+
+@Composable
+private fun ChatLockConfigDialog(
+    isLocked: Boolean,
+    initialBiometric: Boolean,
+    accentColor: Color,
+    onDismiss: () -> Unit,
+    onSave: (pin: String, biometric: Boolean) -> Unit,
+    onDisable: () -> Unit,
+) {
+    var pin by remember { mutableStateOf("") }
+    var biometric by remember { mutableStateOf(initialBiometric) }
+    val supportsBio = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = GlassSurface,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = { Text(if (isLocked) "Manage Chat Lock" else "Enable Per-Chat Lock") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    "Set a 4-digit PIN (stored as a salted SHA-256 hash). Leaving this chat automatically re-locks it.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                OutlinedTextField(
+                    value = pin,
+                    onValueChange = { next ->
+                        if (next.length <= 4 && next.all { it.isDigit() }) pin = next
+                    },
+                    label = { Text("4-digit PIN") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    colors = glassTextFieldColors(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("lock_pin_input"),
+                )
+                if (supportsBio) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "Allow biometric unlock",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextPrimary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Switch(
+                            checked = biometric,
+                            onCheckedChange = { biometric = it },
+                            colors = SwitchDefaults.colors(checkedThumbColor = ObsidianBg, checkedTrackColor = accentColor),
+                        )
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            if (isLocked) {
+                TextButton(onClick = onDisable) {
+                    Text("Remove Lock", color = StatusDanger)
+                }
+            } else {
+                TextButton(onClick = onDismiss) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(pin, biometric) },
+                enabled = pin.length == 4,
+                colors = ButtonDefaults.buttonColors(containerColor = accentColor, contentColor = ObsidianBg),
+                modifier = Modifier.testTag("lock_save_button"),
+            ) {
+                Text("Save Lock", fontWeight = FontWeight.SemiBold)
+            }
+        },
+    )
+}
