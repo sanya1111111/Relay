@@ -1,12 +1,19 @@
 package com.example.util
 
+import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import java.io.File
+import java.io.FileInputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -57,6 +64,116 @@ object MediaHelper {
                 sizeBytes = if (sizeBytes > 0L) sizeBytes else destFile.length(),
             )
         }.getOrNull()
+    }
+
+    fun resolveLocalFile(uriString: String?): File? {
+        if (uriString.isNullOrBlank()) return null
+        val path = Uri.parse(uriString).path ?: return null
+        return File(path).takeIf { it.exists() && it.length() > 0L }
+    }
+
+    fun guessMimeType(displayName: String?): String {
+        val ext = displayName
+            ?.substringAfterLast('.', "")
+            ?.lowercase(Locale.US)
+            .orEmpty()
+        if (ext.isBlank()) return "*/*"
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: when (ext) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "pdf" -> "application/pdf"
+            "zip" -> "application/zip"
+            "mp4" -> "video/mp4"
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "txt" -> "text/plain"
+            "apk" -> "application/vnd.android.package-archive"
+            else -> "*/*"
+        }
+    }
+
+    fun openFileWithSystem(context: Context, uriString: String, displayName: String?): Result<Unit> = runCatching {
+        val file = resolveLocalFile(uriString) ?: error("File not available yet.")
+        val contentUri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            file,
+        )
+        val mime = guessMimeType(displayName ?: file.name)
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(contentUri, mime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val chooser = Intent.createChooser(viewIntent, "Open ${displayName ?: file.name}").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(chooser)
+    }
+
+    fun saveImageToGallery(context: Context, uriString: String, displayName: String): Result<String> = runCatching {
+        val file = resolveLocalFile(uriString) ?: error("Photo not available yet.")
+        val cleanName = displayName.ifBlank { "OFChat_${System.currentTimeMillis()}.jpg" }
+        val mime = guessMimeType(cleanName).let { if (it.startsWith("image/")) it else "image/jpeg" }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, cleanName)
+                put(MediaStore.Images.Media.MIME_TYPE, mime)
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/OF Chat")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: error("Could not create gallery entry.")
+            resolver.openOutputStream(uri)?.use { out ->
+                FileInputStream(file).use { input -> input.copyTo(out) }
+            } ?: error("Could not write photo.")
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            "Saved to Pictures/OF Chat/$cleanName"
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "OF Chat")
+            dir.mkdirs()
+            val outFile = File(dir, cleanName.replace(Regex("[^a-zA-Z0-9._-]"), "_"))
+            file.copyTo(outFile, overwrite = true)
+            "Saved to Pictures/OF Chat/${outFile.name}"
+        }
+    }
+
+    fun saveFileToDownloads(context: Context, uriString: String, displayName: String): Result<String> = runCatching {
+        val file = resolveLocalFile(uriString) ?: error("File not available yet.")
+        val cleanName = displayName.ifBlank { "OFChat_${System.currentTimeMillis()}.bin" }
+        val mime = guessMimeType(cleanName).let { if (it == "*/*") "application/octet-stream" else it }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, cleanName)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/OF Chat")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("Could not create download entry.")
+            resolver.openOutputStream(uri)?.use { out ->
+                FileInputStream(file).use { input -> input.copyTo(out) }
+            } ?: error("Could not write file.")
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            "Saved to Downloads/OF Chat/$cleanName"
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "OF Chat")
+            dir.mkdirs()
+            val outFile = File(dir, cleanName.replace(Regex("[^a-zA-Z0-9._-]"), "_"))
+            file.copyTo(outFile, overwrite = true)
+            "Saved to Downloads/OF Chat/${outFile.name}"
+        }
     }
 
     fun formatBytes(bytes: Long): String {

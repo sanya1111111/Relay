@@ -73,6 +73,9 @@ interface RelayDao {
     @Query("UPDATE messages SET deliveryState = :state WHERE messageId = :messageId")
     suspend fun updateMessageState(messageId: String, state: String)
 
+    @Query("UPDATE messages SET mediaUri = :mediaUri, mediaSizeBytes = :sizeBytes, deliveryState = :state WHERE messageId = :messageId")
+    suspend fun updateMessageMediaCompleted(messageId: String, mediaUri: String, sizeBytes: Long, state: String)
+
     @Query("DELETE FROM messages WHERE chatId = :chatId")
     suspend fun deleteMessagesForChat(chatId: String)
 

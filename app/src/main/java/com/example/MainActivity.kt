@@ -157,6 +157,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
     val typingPeerIds by viewModel.typingPeerIds.collectAsStateWithLifecycle()
     val connectionRequests by viewModel.connectionRequests.collectAsStateWithLifecycle()
     val pendingRequestCount by viewModel.pendingRequestCount.collectAsStateWithLifecycle()
+    val transferProgress by viewModel.transferProgress.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val localFingerprint = remember { viewModel.getLocalFingerprint() }
@@ -234,6 +235,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                     isPeerConnected = peerConnected,
                     isPeerConnecting = peerConnecting,
                     isPeerTyping = peerTyping,
+                    transferProgress = transferProgress,
                     approvalStatus = approvalStatus,
                     onAcceptRequest = { viewModel.acceptChatRequest(chat) },
                     onRejectRequest = { viewModel.rejectChatRequest(chat) },

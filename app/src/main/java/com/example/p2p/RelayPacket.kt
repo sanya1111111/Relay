@@ -17,6 +17,9 @@ object PacketKind {
     const val CONNECT_REQUEST = "CONNECT_REQUEST"
     const val CONNECT_ACCEPT = "CONNECT_ACCEPT"
     const val CONNECT_REJECT = "CONNECT_REJECT"
+    const val FILE_START = "FILE_START"
+    const val FILE_CHUNK = "FILE_CHUNK"
+    const val FILE_COMPLETE = "FILE_COMPLETE"
 }
 
 /**
@@ -45,6 +48,9 @@ data class RelayPacket(
     val ttl: Int = 4,
     val visitedNodes: List<String> = emptyList(),
     val isTyping: Boolean = false,
+    val transferId: String = "",
+    val chunkIndex: Int = 0,
+    val totalChunks: Int = 0,
     val timestampMillis: Long = System.currentTimeMillis(),
 ) {
     fun toJsonLine(): String {
@@ -69,6 +75,9 @@ data class RelayPacket(
             put("ttl", ttl)
             put("visitedNodes", JSONArray(visitedNodes))
             put("isTyping", isTyping)
+            put("transferId", transferId)
+            put("chunkIndex", chunkIndex)
+            put("totalChunks", totalChunks)
             put("timestampMillis", timestampMillis)
         }
         return obj.toString() + "\n"
@@ -102,6 +111,9 @@ data class RelayPacket(
                 ttl = obj.optInt("ttl", 4),
                 visitedNodes = visited,
                 isTyping = obj.optBoolean("isTyping", false),
+                transferId = obj.optString("transferId"),
+                chunkIndex = obj.optInt("chunkIndex", 0),
+                totalChunks = obj.optInt("totalChunks", 0),
                 timestampMillis = obj.optLong("timestampMillis", System.currentTimeMillis()),
             )
         }.getOrNull()

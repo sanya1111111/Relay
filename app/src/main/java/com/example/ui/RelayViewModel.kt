@@ -27,6 +27,7 @@ import com.example.p2p.PacketKind
 import com.example.p2p.RelayEngineHolder
 import com.example.p2p.RelayMeshService
 import com.example.p2p.RelayPacket
+import com.example.p2p.TransferProgress
 import com.example.p2p.WifiDirectRelayEngine
 import com.example.util.MediaHelper
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -93,6 +94,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
 
     val p2pState: StateFlow<P2pEngineState> = p2pEngine.state
     val remoteVideoFrame: StateFlow<Bitmap?> = mediaEngine.remoteVideoFrame
+    val transferProgress: StateFlow<Map<String, TransferProgress>> = RelayEngineHolder.transferProgress
 
     private val _environmentGate = MutableStateFlow(EnvironmentMonitor.check(application))
     val environmentGate: StateFlow<EnvironmentGateState> = _environmentGate.asStateFlow()

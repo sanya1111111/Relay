@@ -6,7 +6,19 @@ import com.example.data.ConnectionRequestStore
 import com.example.data.RelayRepository
 import com.example.data.db.AppDatabase
 import com.example.data.prefs.LocalProfileStore
+import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+
+@Immutable
+data class TransferProgress(
+    val messageId: String,
+    val bytesTransferred: Long,
+    val totalBytes: Long,
+    val percent: Int,
+    val isOutgoing: Boolean,
+    val isComplete: Boolean = false,
+)
 
 /**
  * Application-scoped holder ensuring the ViewModel and [RelayMeshService] share the exact same
@@ -46,6 +58,18 @@ object RelayEngineHolder {
 
     @Volatile
     var pendingCallAction: MutableStateFlow<Pair<RelayPacket, Boolean>?> = MutableStateFlow(null)
+
+    val transferProgress: MutableStateFlow<Map<String, TransferProgress>> = MutableStateFlow(emptyMap())
+
+    fun updateTransferProgress(progress: TransferProgress) {
+        transferProgress.update { current -> current + (progress.messageId to progress) }
+    }
+
+    fun clearTransferProgress(messageId: String) {
+        transferProgress.update { current ->
+            if (current.containsKey(messageId)) current - messageId else current
+        }
+    }
 
     fun getMediaEngine(): MediaStreamEngine {
         return mediaEngineInstance ?: synchronized(this) {

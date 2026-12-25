@@ -42,15 +42,22 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
@@ -93,8 +100,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -105,6 +115,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.RequestStatus
@@ -114,6 +126,7 @@ import com.example.data.db.LinkType
 import com.example.data.db.MessageEntity
 import com.example.data.db.MessageType
 import com.example.p2p.EnvironmentMonitor
+import com.example.p2p.TransferProgress
 import com.example.ui.components.GlassCard
 import com.example.ui.components.MonogramAvatar
 import com.example.ui.components.ObsidianGlassBackground
@@ -143,6 +156,7 @@ fun ChatScreen(
     isPeerConnected: Boolean,
     isPeerConnecting: Boolean,
     isPeerTyping: Boolean = false,
+    transferProgress: Map<String, TransferProgress> = emptyMap(),
     approvalStatus: RequestStatus? = null,
     onAcceptRequest: () -> Unit = {},
     onRejectRequest: () -> Unit = {},
@@ -195,6 +209,7 @@ fun ChatScreen(
     var showThemeSheet by remember { mutableStateOf(false) }
     var showLockDialog by remember { mutableStateOf(false) }
     var showSafetyDialog by remember { mutableStateOf(false) }
+    var previewPhotoMessage by remember { mutableStateOf<MessageEntity?>(null) }
 
     val voiceRecorder = remember { VoiceNoteRecorder(context) }
     val voicePlayer = remember { VoiceNotePlayer() }
@@ -662,8 +677,39 @@ fun ChatScreen(
                 items(items = messages, key = { it.messageId }) { msg ->
                     MessageBubbleRow(
                         message = msg,
+                        progress = transferProgress[msg.messageId],
                         palette = palette,
                         isPlayingVoice = playingMessageId == msg.messageId,
+                        onOpenPhoto = { previewPhotoMessage = msg },
+                        onDownloadPhoto = {
+                            val uri = msg.mediaUri ?: return@MessageBubbleRow
+                            val res = MediaHelper.saveImageToGallery(
+                                context = context,
+                                uriString = uri,
+                                displayName = msg.mediaName ?: "photo_${msg.messageId.take(6)}.jpg",
+                            )
+                            onNotify(
+                                res.getOrElse { "Could not save photo: ${it.message ?: "error"}" },
+                            )
+                        },
+                        onOpenFile = {
+                            val uri = msg.mediaUri ?: return@MessageBubbleRow
+                            val res = MediaHelper.openFileWithSystem(context, uri, msg.mediaName)
+                            res.onFailure {
+                                onNotify("No app found to open this file. Tap Download to save it.")
+                            }
+                        },
+                        onDownloadFile = {
+                            val uri = msg.mediaUri ?: return@MessageBubbleRow
+                            val res = MediaHelper.saveFileToDownloads(
+                                context = context,
+                                uriString = uri,
+                                displayName = msg.mediaName ?: "file_${msg.messageId.take(6)}",
+                            )
+                            onNotify(
+                                res.getOrElse { "Could not save file: ${it.message ?: "error"}" },
+                            )
+                        },
                         onTogglePlayVoice = {
                             val uri = msg.mediaUri ?: return@MessageBubbleRow
                             val nowPlaying = voicePlayer.toggle(msg.messageId, uri) {
@@ -1035,13 +1081,141 @@ fun ChatScreen(
             },
         )
     }
+
+    // Full-screen zoomable Photo Viewer with Download & Open actions
+    previewPhotoMessage?.let { photoMsg ->
+        val photoUri = photoMsg.mediaUri
+        if (!photoUri.isNullOrBlank()) {
+            PhotoViewerDialog(
+                title = photoMsg.mediaName ?: "Photo",
+                mediaUri = photoUri,
+                accentColor = palette.accent,
+                onDismiss = { previewPhotoMessage = null },
+                onDownload = {
+                    val res = MediaHelper.saveImageToGallery(
+                        context = context,
+                        uriString = photoUri,
+                        displayName = photoMsg.mediaName ?: "photo_${photoMsg.messageId.take(6)}.jpg",
+                    )
+                    onNotify(res.getOrElse { "Could not save photo: ${it.message ?: "error"}" })
+                },
+                onOpenExternal = {
+                    val res = MediaHelper.openFileWithSystem(context, photoUri, photoMsg.mediaName)
+                    res.onFailure { onNotify("No external gallery app available.") }
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun PhotoViewerDialog(
+    title: String,
+    mediaUri: String,
+    accentColor: Color,
+    onDismiss: () -> Unit,
+    onDownload: () -> Unit,
+    onOpenExternal: () -> Unit,
+) {
+    var scale by remember { mutableStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xF505070B))
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            if (scale > 1.05f) {
+                                scale = 1f
+                                offset = Offset.Zero
+                            } else {
+                                scale = 2.5f
+                            }
+                        },
+                    )
+                },
+        ) {
+            AsyncImage(
+                model = mediaUri,
+                contentDescription = title,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            val newScale = (scale * zoom).coerceIn(1f, 4f)
+                            scale = newScale
+                            offset = if (newScale > 1f) {
+                                Offset(offset.x + pan.x, offset.y + pan.y)
+                            } else {
+                                Offset.Zero
+                            }
+                        }
+                    }
+                    .graphicsLayer(
+                        scaleX = scale,
+                        scaleY = scale,
+                        translationX = offset.x,
+                        translationY = offset.y,
+                    ),
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .background(Color(0xB3070A10))
+                    .statusBarsPadding()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("photo_viewer_close"),
+                ) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Close photo viewer", tint = TextPrimary)
+                }
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    onClick = onOpenExternal,
+                    modifier = Modifier.testTag("photo_viewer_open_external"),
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Open photo", tint = TextPrimary)
+                }
+                IconButton(
+                    onClick = onDownload,
+                    modifier = Modifier.testTag("photo_viewer_download"),
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = "Download photo", tint = accentColor)
+                }
+            }
+        }
+    }
 }
 
 @Composable
 private fun MessageBubbleRow(
     message: MessageEntity,
+    progress: TransferProgress?,
     palette: ChatThemePalette,
     isPlayingVoice: Boolean,
+    onOpenPhoto: () -> Unit,
+    onDownloadPhoto: () -> Unit,
+    onOpenFile: () -> Unit,
+    onDownloadFile: () -> Unit,
     onTogglePlayVoice: () -> Unit,
 ) {
     if (message.type == MessageType.SYSTEM) {
@@ -1066,6 +1240,15 @@ private fun MessageBubbleRow(
 
     val isOut = message.isOutgoing
     val align = if (isOut) Alignment.End else Alignment.Start
+    val isMediaMessage = message.type == MessageType.IMAGE ||
+        message.type == MessageType.FILE ||
+        message.type == MessageType.VOICE
+    val isTransferring = isMediaMessage && (
+        (progress != null && progress.percent < 100) ||
+            message.deliveryState == DeliveryState.SENDING
+        )
+    val transferPercent = progress?.percent ?: 0
+    val hasLocalMedia = !message.mediaUri.isNullOrBlank()
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -1082,21 +1265,101 @@ private fun MessageBubbleRow(
                 )
             }
 
-            message.type == MessageType.IMAGE && !message.mediaUri.isNullOrBlank() -> {
+            message.type == MessageType.IMAGE -> {
                 Box(
                     modifier = Modifier
-                        .widthIn(max = 240.dp)
+                        .widthIn(min = 190.dp, max = 248.dp)
+                        .aspectRatio(4f / 3f)
                         .clip(RoundedCornerShape(20.dp))
-                        .border(0.8.dp, if (isOut) palette.outgoingBorder else palette.incomingBorder, RoundedCornerShape(20.dp)),
+                        .background(Color(0xFF101520))
+                        .border(0.8.dp, if (isOut) palette.outgoingBorder else palette.incomingBorder, RoundedCornerShape(20.dp))
+                        .clickable(enabled = hasLocalMedia && !isTransferring, onClick = onOpenPhoto)
+                        .testTag("photo_bubble_${message.messageId}"),
                 ) {
-                    AsyncImage(
-                        model = message.mediaUri,
-                        contentDescription = message.mediaName ?: "Photo message",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(4f / 3f),
-                    )
+                    if (hasLocalMedia) {
+                        AsyncImage(
+                            model = message.mediaUri,
+                            contentDescription = message.mediaName ?: "Photo message",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Image,
+                                contentDescription = null,
+                                tint = TextTertiary,
+                                modifier = Modifier.size(40.dp),
+                            )
+                        }
+                    }
+
+                    if (isTransferring) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0x9906080E)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier.size(58.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    CircularProgressIndicator(
+                                        progress = { (transferPercent / 100f).coerceIn(0.03f, 1f) },
+                                        strokeWidth = 3.5.dp,
+                                        trackColor = Color(0x44FFFFFF),
+                                        color = palette.accent,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                    Text(
+                                        text = "$transferPercent%",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                                Text(
+                                    text = if (isOut) "Sending…" else "Receiving…",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White,
+                                )
+                            }
+                        }
+                    } else if (hasLocalMedia) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(6.dp)
+                                .size(48.dp)
+                                .clickable(onClick = onDownloadPhoto)
+                                .testTag("photo_download_${message.messageId}"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xB8090C14))
+                                    .border(0.7.dp, Color(0x55FFFFFF), CircleShape),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Download,
+                                    contentDescription = "Save photo to gallery",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1106,26 +1369,46 @@ private fun MessageBubbleRow(
                     borderColor = if (isOut) palette.outgoingBorder else palette.incomingBorder,
                     fillTop = if (isOut) palette.outgoingBubble else palette.incomingBubble,
                     fillBottom = if (isOut) palette.outgoingBubble.copy(alpha = 0.85f) else palette.incomingBubble,
-                    contentPadding = PaddingValues(12.dp),
-                    modifier = Modifier.widthIn(max = 250.dp),
+                    contentPadding = PaddingValues(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                    onClick = if (hasLocalMedia && !isTransferring) onOpenFile else null,
+                    modifier = Modifier
+                        .widthIn(min = 210.dp, max = 278.dp)
+                        .testTag("file_bubble_${message.messageId}"),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(palette.accent.copy(alpha = 0.16f)),
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(13.dp))
+                                .background(palette.accent.copy(alpha = 0.14f)),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.InsertDriveFile,
-                                contentDescription = null,
-                                tint = palette.accent,
-                                modifier = Modifier.size(20.dp),
-                            )
+                            if (isTransferring) {
+                                CircularProgressIndicator(
+                                    progress = { (transferPercent / 100f).coerceIn(0.03f, 1f) },
+                                    strokeWidth = 3.dp,
+                                    trackColor = Color(0x33FFFFFF),
+                                    color = palette.accent,
+                                    modifier = Modifier.size(34.dp),
+                                )
+                                Text(
+                                    text = "$transferPercent%",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextPrimary,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 9.sp,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.InsertDriveFile,
+                                    contentDescription = null,
+                                    tint = palette.accent,
+                                    modifier = Modifier.size(21.dp),
+                                )
+                            }
                         }
                         Spacer(modifier = Modifier.width(10.dp))
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = message.mediaName ?: "Attachment",
                                 style = MaterialTheme.typography.titleSmall,
@@ -1134,10 +1417,34 @@ private fun MessageBubbleRow(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = MediaHelper.formatBytes(message.mediaSizeBytes),
+                                text = when {
+                                    isTransferring ->
+                                        "${if (isOut) "Sending" else "Receiving"} $transferPercent% • ${MediaHelper.formatBytes(message.mediaSizeBytes)}"
+                                    message.deliveryState == DeliveryState.FAILED ->
+                                        "Transfer failed • ${MediaHelper.formatBytes(message.mediaSizeBytes)}"
+                                    hasLocalMedia ->
+                                        "${MediaHelper.formatBytes(message.mediaSizeBytes)} • Tap to open"
+                                    else ->
+                                        MediaHelper.formatBytes(message.mediaSizeBytes)
+                                },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = TextSecondary,
+                                color = if (message.deliveryState == DeliveryState.FAILED) StatusDanger else TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
+                        }
+                        if (hasLocalMedia && !isTransferring) {
+                            IconButton(
+                                onClick = onDownloadFile,
+                                modifier = Modifier.testTag("file_download_${message.messageId}"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Download,
+                                    contentDescription = "Save file to Downloads",
+                                    tint = palette.accent,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -1150,30 +1457,40 @@ private fun MessageBubbleRow(
                     fillTop = if (isOut) palette.outgoingBubble else palette.incomingBubble,
                     fillBottom = if (isOut) palette.outgoingBubble.copy(alpha = 0.85f) else palette.incomingBubble,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                    onClick = onTogglePlayVoice,
+                    onClick = if (hasLocalMedia && !isTransferring) onTogglePlayVoice else null,
                     modifier = Modifier.widthIn(min = 180.dp, max = 240.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(36.dp)
                                 .clip(CircleShape)
                                 .background(palette.accent),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Icon(
-                                imageVector = if (isPlayingVoice) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                contentDescription = stringResource(
-                                    if (isPlayingVoice) R.string.cd_pause_audio else R.string.cd_play_audio,
-                                ),
-                                tint = ObsidianBg,
-                                modifier = Modifier.size(18.dp),
-                            )
+                            if (isTransferring) {
+                                CircularProgressIndicator(
+                                    progress = { (transferPercent / 100f).coerceIn(0.05f, 1f) },
+                                    strokeWidth = 2.5.dp,
+                                    trackColor = Color(0x44000000),
+                                    color = ObsidianBg,
+                                    modifier = Modifier.size(26.dp),
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = if (isPlayingVoice) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    contentDescription = stringResource(
+                                        if (isPlayingVoice) R.string.cd_pause_audio else R.string.cd_play_audio,
+                                    ),
+                                    tint = ObsidianBg,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
                         }
                         Spacer(modifier = Modifier.width(10.dp))
                         Column {
                             Text(
-                                text = "Voice note",
+                                text = if (isTransferring) "${if (isOut) "Sending" else "Receiving"} $transferPercent%" else "Voice note",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = TextPrimary,
                             )
@@ -1235,17 +1552,65 @@ private fun MessageBubbleRow(
                 color = TextTertiary,
             )
             if (isOut) {
-                Icon(
-                    imageVector = Icons.Rounded.DoneAll,
-                    contentDescription = message.deliveryState,
-                    tint = when (message.deliveryState) {
-                        DeliveryState.DELIVERED -> StatusReady
-                        DeliveryState.RELAYED -> palette.accent
-                        DeliveryState.FAILED -> StatusDanger
-                        else -> TextSecondary
-                    },
-                    modifier = Modifier.size(13.dp),
-                )
+                when {
+                    // For photos/files/voice: NO delivery tick until 100% transferred & ACKed!
+                    isMediaMessage && (isTransferring || message.deliveryState == DeliveryState.SENT) -> {
+                        CircularProgressIndicator(
+                            progress = { (transferPercent / 100f).coerceIn(0.05f, 0.99f) },
+                            strokeWidth = 1.6.dp,
+                            trackColor = Color(0x33FFFFFF),
+                            color = palette.accent,
+                            modifier = Modifier.size(11.dp),
+                        )
+                        Text(
+                            text = "${transferPercent.coerceIn(0, 99)}%",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.accent,
+                            fontSize = 10.sp,
+                        )
+                    }
+
+                    message.deliveryState == DeliveryState.FAILED -> {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = "Failed",
+                            tint = StatusDanger,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = "Failed",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StatusDanger,
+                            fontSize = 10.sp,
+                        )
+                    }
+
+                    message.deliveryState == DeliveryState.SENDING -> {
+                        CircularProgressIndicator(
+                            strokeWidth = 1.5.dp,
+                            color = TextSecondary,
+                            modifier = Modifier.size(10.dp),
+                        )
+                    }
+
+                    message.deliveryState == DeliveryState.DELIVERED -> {
+                        Icon(
+                            imageVector = Icons.Rounded.DoneAll,
+                            contentDescription = "Delivered 100%",
+                            tint = StatusReady,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+
+                    else -> {
+                        Icon(
+                            imageVector = Icons.Rounded.Done,
+                            contentDescription = message.deliveryState,
+                            tint = TextSecondary,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                }
             }
         }
     }

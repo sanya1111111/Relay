@@ -20,6 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -113,6 +114,12 @@ class WifiDirectRelayEngine(private val context: Context) {
 
     private val _incomingConnectionSignals = MutableSharedFlow<RelayPacket>(extraBufferCapacity = 32)
     val incomingConnectionSignals: SharedFlow<RelayPacket> = _incomingConnectionSignals.asSharedFlow()
+
+    private val _incomingFileSignals = MutableSharedFlow<RelayPacket>(
+        extraBufferCapacity = 128,
+        onBufferOverflow = BufferOverflow.SUSPEND,
+    )
+    val incomingFileSignals: SharedFlow<RelayPacket> = _incomingFileSignals.asSharedFlow()
 
     private val _peerHandshakes = MutableSharedFlow<PeerHandshake>(extraBufferCapacity = 16)
     val peerHandshakes: SharedFlow<PeerHandshake> = _peerHandshakes.asSharedFlow()
@@ -312,6 +319,25 @@ class WifiDirectRelayEngine(private val context: Context) {
             ttl = 1,
         )
         return transmitPacket(packet)
+    }
+
+    fun isSessionLive(): Boolean {
+        val sess = activeSession
+        return _state.value.isConnected && sess != null && !sess.closed
+    }
+
+    suspend fun sendAck(packetId: String, recipientPeerId: String = "DIRECT"): Boolean {
+        val ack = RelayPacket(
+            packetId = packetId,
+            kind = PacketKind.ACK,
+            senderId = localNodeId,
+            senderName = localDisplayName,
+            senderPublicKeyBase64 = localPublicKeyBase64,
+            recipientId = recipientPeerId,
+            hopCount = 1,
+            ttl = 1,
+        )
+        return transmitPacket(ack)
     }
 
     fun sendTyping(isTyping: Boolean) {
@@ -1056,7 +1082,7 @@ class WifiDirectRelayEngine(private val context: Context) {
         }
     }
 
-    private fun handleIncomingPacketOnSession(session: ActiveSession, packet: RelayPacket) {
+    private suspend fun handleIncomingPacketOnSession(session: ActiveSession, packet: RelayPacket) {
         val remoteHost = session.remoteHost
         if (remoteHost.isNotBlank()) {
             knownRemoteHosts.add(remoteHost)
@@ -1142,6 +1168,15 @@ class WifiDirectRelayEngine(private val context: Context) {
                 if (isNew) _incomingConnectionSignals.tryEmit(packet)
                 return
             }
+
+            PacketKind.FILE_START,
+            PacketKind.FILE_CHUNK,
+            PacketKind.FILE_COMPLETE,
+            -> {
+                // Suspend-emit guarantees zero dropped chunks even for large multi-MB photos/files
+                _incomingFileSignals.emit(packet)
+                return
+            }
         }
 
         // Direct CHAT packet
@@ -1161,7 +1196,13 @@ class WifiDirectRelayEngine(private val context: Context) {
     }
 
     suspend fun transmitPacket(packet: RelayPacket): Boolean = withContext(Dispatchers.IO) {
-        if (packet.kind != PacketKind.ACK && packet.kind != PacketKind.HELLO && packet.kind != PacketKind.PING && packet.kind != PacketKind.PONG) {
+        if (packet.kind != PacketKind.ACK &&
+            packet.kind != PacketKind.HELLO &&
+            packet.kind != PacketKind.PING &&
+            packet.kind != PacketKind.PONG &&
+            packet.kind != PacketKind.TYPING &&
+            packet.kind != PacketKind.FILE_CHUNK
+        ) {
             synchronized(seenPackets) { seenPackets.add(packet.packetId) }
         }
 

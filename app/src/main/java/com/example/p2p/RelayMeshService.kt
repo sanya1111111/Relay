@@ -226,6 +226,23 @@ class RelayMeshService : Service() {
         }
 
         serviceScope.launch {
+            engine.incomingFileSignals.collect { signal ->
+                // Strict approval gate: unaccepted or rejected peers cannot send photos/files
+                if (!requestStore.isAccepted(signal.senderId, signal.senderDeviceAddress)) {
+                    return@collect
+                }
+                val completedInfo = repository.handleIncomingFileSignal(signal)
+                if (completedInfo != null && !RelayEngineHolder.isAppInForeground) {
+                    showIncomingMessageNotification(
+                        completedInfo.chatId,
+                        completedInfo.senderName,
+                        completedInfo.previewText,
+                    )
+                }
+            }
+        }
+
+        serviceScope.launch {
             engine.peerHandshakes.collect { handshake ->
                 requestStore.migratePeerKey(
                     nodeId = handshake.nodeId,
