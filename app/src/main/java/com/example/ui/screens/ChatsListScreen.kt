@@ -57,7 +57,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.ConnectionRequestItem
 import com.example.data.RelayRepository
+import com.example.data.RequestStatus
 import com.example.data.db.ChatThreadEntity
 import com.example.data.prefs.LocalProfile
 import com.example.p2p.DiscoveredPeer
@@ -93,6 +95,7 @@ fun ChatsListScreen(
     onAddPeer: (DiscoveredPeer) -> Unit,
     onOpenDiscover: () -> Unit,
     typingPeerIds: Set<String> = emptySet(),
+    connectionRequests: List<ConnectionRequestItem> = emptyList(),
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -275,7 +278,7 @@ fun ChatsListScreen(
                             modifier = Modifier.weight(1f),
                         )
                         Text(
-                            text = "Discover",
+                            text = "Requests",
                             style = MaterialTheme.typography.labelMedium,
                             color = activeColor,
                             fontWeight = FontWeight.SemiBold,
@@ -326,7 +329,7 @@ fun ChatsListScreen(
                         ) {
                             Icon(Icons.Rounded.PersonAdd, null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Add", fontWeight = FontWeight.SemiBold)
+                            Text("Request", fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -401,7 +404,7 @@ fun ChatsListScreen(
                                 shape = RoundedCornerShape(14.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = AccentIce, contentColor = ObsidianBg),
                             ) {
-                                Text("Open Discover", fontWeight = FontWeight.SemiBold)
+                                Text("Open Requests", fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
@@ -411,11 +414,13 @@ fun ChatsListScreen(
             items(items = filteredChats, key = { it.chatId }) { chat ->
                 val connected = isChatConnected(chat, p2pState)
                 val connecting = !connected && isChatConnecting(chat, p2pState)
+                val approval = findApprovalStatus(chat, connectionRequests)
                 ChatThreadCard(
                     chat = chat,
                     isConnected = connected,
                     isConnecting = connecting,
                     isTyping = connected && chat.peerId in typingPeerIds,
+                    approvalStatus = approval,
                     onClick = { onOpenChat(chat.chatId) },
                 )
             }
@@ -470,12 +475,27 @@ private fun isChatConnecting(chat: ChatThreadEntity, p2pState: P2pEngineState): 
     return chatAddr != null && connAddr != null && chatAddr.equals(connAddr, ignoreCase = true)
 }
 
+private fun findApprovalStatus(
+    chat: ChatThreadEntity,
+    requests: List<ConnectionRequestItem>,
+): RequestStatus? {
+    requests.firstOrNull { it.peerId == chat.peerId }?.let { return it.status }
+    val chatAddr = chat.deviceAddress.takeIf { it.isNotBlank() && it != RelayRepository.PLACEHOLDER_MAC }
+    if (chatAddr != null) {
+        requests.firstOrNull {
+            it.deviceAddress.isNotBlank() && it.deviceAddress.equals(chatAddr, ignoreCase = true)
+        }?.let { return it.status }
+    }
+    return null
+}
+
 @Composable
 private fun ChatThreadCard(
     chat: ChatThreadEntity,
     isConnected: Boolean,
     isConnecting: Boolean,
     isTyping: Boolean,
+    approvalStatus: RequestStatus?,
     onClick: () -> Unit,
 ) {
     val palette = ChatThemes.byId(chat.themeId)
@@ -576,11 +596,18 @@ private fun ChatThreadCard(
 
                 StatusPill(
                     label = when {
+                        approvalStatus == RequestStatus.REJECTED -> "REJECTED"
+                        approvalStatus == RequestStatus.PENDING_INCOMING -> "REQUEST • ACCEPT/REJECT"
+                        approvalStatus == RequestStatus.PENDING_OUTGOING -> "PENDING APPROVAL"
+                        isConnected && approvalStatus == RequestStatus.ACCEPTED -> "ACCEPTED • CONNECTED"
                         isConnected -> "CONNECTED • DIRECT"
                         isConnecting -> "CONNECTING…"
                         else -> "DISCONNECTED • RECONNECT"
                     },
                     tint = when {
+                        approvalStatus == RequestStatus.REJECTED -> StatusDanger
+                        approvalStatus == RequestStatus.PENDING_INCOMING ||
+                            approvalStatus == RequestStatus.PENDING_OUTGOING -> StatusWarning
                         isConnected -> StatusReady
                         isConnecting -> StatusWarning
                         else -> StatusDanger

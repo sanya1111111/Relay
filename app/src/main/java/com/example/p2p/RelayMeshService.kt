@@ -59,6 +59,16 @@ class RelayMeshService : Service() {
                 handleNotificationCallAction(intent, accepted = false)
                 return START_STICKY
             }
+
+            ACTION_ACCEPT_REQUEST -> {
+                handleNotificationRequestAction(intent, accepted = true)
+                return START_STICKY
+            }
+
+            ACTION_REJECT_REQUEST -> {
+                handleNotificationRequestAction(intent, accepted = false)
+                return START_STICKY
+            }
         }
 
         val initialState = RelayEngineHolder.getEngine(applicationContext).state.value
@@ -140,9 +150,54 @@ class RelayMeshService : Service() {
         }
     }
 
+    private fun handleNotificationRequestAction(intent: Intent, accepted: Boolean) {
+        val senderId = intent.getStringExtra(EXTRA_SENDER_ID).orEmpty()
+        val senderName = intent.getStringExtra(EXTRA_SENDER_NAME).orEmpty().ifBlank { "OF Chat Peer" }
+        val senderKey = intent.getStringExtra(EXTRA_SENDER_KEY).orEmpty()
+        val senderAddr = intent.getStringExtra(EXTRA_SENDER_ADDR).orEmpty()
+        cancelRequestNotification(senderId)
+
+        val engine = RelayEngineHolder.getEngine(applicationContext)
+        val repository = RelayEngineHolder.getRepository(applicationContext)
+        val requestStore = RelayEngineHolder.getRequestStore(applicationContext)
+
+        serviceScope.launch {
+            if (accepted) {
+                requestStore.markAccepted(
+                    peerId = senderId,
+                    peerName = senderName,
+                    deviceAddress = senderAddr,
+                    publicKeyBase64 = senderKey,
+                )
+                engine.sendConnectionSignalSuspend(PacketKind.CONNECT_ACCEPT, senderId)
+                val chatId = repository.openOrCreatePeerChat(
+                    peerId = senderId,
+                    peerName = senderName,
+                    deviceAddress = senderAddr,
+                    peerPubKey = senderKey,
+                    preferIncomingDisplayName = true,
+                )
+                val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    putExtra(EXTRA_OPEN_CHAT_ID, chatId)
+                }
+                runCatching { startActivity(openIntent) }
+            } else {
+                requestStore.markRejected(
+                    peerId = senderId,
+                    peerName = senderName,
+                    deviceAddress = senderAddr,
+                    publicKeyBase64 = senderKey,
+                )
+                engine.sendConnectionSignalSuspend(PacketKind.CONNECT_REJECT, senderId)
+            }
+        }
+    }
+
     private fun startEngineAndObservers() {
         val engine = RelayEngineHolder.getEngine(applicationContext)
         val repository = RelayEngineHolder.getRepository(applicationContext)
+        val requestStore = RelayEngineHolder.getRequestStore(applicationContext)
         val profileStore = RelayEngineHolder.getProfileStore(applicationContext)
         val crypto = RelayEngineHolder.getCrypto(applicationContext)
 
@@ -159,6 +214,10 @@ class RelayMeshService : Service() {
 
         serviceScope.launch {
             engine.incomingPackets.collect { packet ->
+                // Strict approval gate: unaccepted or rejected peers cannot deliver messages
+                if (!requestStore.isAccepted(packet.senderId, packet.senderDeviceAddress)) {
+                    return@collect
+                }
                 val info = repository.handleIncomingPacket(packet)
                 if (!RelayEngineHolder.isAppInForeground) {
                     showIncomingMessageNotification(info.chatId, info.senderName, info.previewText)
@@ -168,12 +227,97 @@ class RelayMeshService : Service() {
 
         serviceScope.launch {
             engine.peerHandshakes.collect { handshake ->
-                val chatId = repository.handlePeerHandshake(handshake)
-                if (!RelayEngineHolder.isAppInForeground && handshake.nodeId != lastNotifiedConnectedNodeId) {
+                requestStore.migratePeerKey(
+                    nodeId = handshake.nodeId,
+                    displayName = handshake.displayName,
+                    deviceAddress = handshake.deviceAddress,
+                    publicKeyBase64 = handshake.publicKeyBase64,
+                )
+                val alreadyAccepted = requestStore.isAccepted(handshake.nodeId, handshake.deviceAddress)
+                val initiatedByUs = engine.consumeConnectInitiatedByUs()
+                if (alreadyAccepted) {
+                    val chatId = repository.handlePeerHandshake(handshake)
+                    if (!RelayEngineHolder.isAppInForeground && handshake.nodeId != lastNotifiedConnectedNodeId) {
+                        lastNotifiedConnectedNodeId = handshake.nodeId
+                        showConnectedNotification(chatId, handshake.displayName.ifBlank { "OF Chat Peer" })
+                    } else if (handshake.nodeId != lastNotifiedConnectedNodeId) {
+                        lastNotifiedConnectedNodeId = handshake.nodeId
+                    }
+                } else {
                     lastNotifiedConnectedNodeId = handshake.nodeId
-                    showConnectedNotification(chatId, handshake.displayName.ifBlank { "OF Chat Peer" })
-                } else if (handshake.nodeId != lastNotifiedConnectedNodeId) {
-                    lastNotifiedConnectedNodeId = handshake.nodeId
+                    if (initiatedByUs) {
+                        requestStore.upsertOutgoingRequest(
+                            peerId = handshake.nodeId,
+                            peerName = handshake.displayName.ifBlank { "OF Chat Peer" },
+                            deviceAddress = handshake.deviceAddress,
+                            publicKeyBase64 = handshake.publicKeyBase64,
+                        )
+                        engine.sendConnectionSignalSuspend(PacketKind.CONNECT_REQUEST, handshake.nodeId)
+                    }
+                }
+            }
+        }
+
+        serviceScope.launch {
+            engine.incomingConnectionSignals.collect { signal ->
+                val peerName = signal.senderName.ifBlank { "OF Chat Peer" }
+                when (signal.kind) {
+                    PacketKind.CONNECT_REQUEST -> {
+                        requestStore.upsertIncomingRequest(
+                            peerId = signal.senderId,
+                            peerName = peerName,
+                            deviceAddress = signal.senderDeviceAddress,
+                            publicKeyBase64 = signal.senderPublicKeyBase64,
+                        )
+                        if (!RelayEngineHolder.isAppInForeground || !RelayEngineHolder.isRequestsTabVisible) {
+                            showConnectionRequestNotification(signal)
+                        }
+                    }
+
+                    PacketKind.CONNECT_ACCEPT -> {
+                        cancelRequestNotification(signal.senderId)
+                        requestStore.markAccepted(
+                            peerId = signal.senderId,
+                            peerName = peerName,
+                            deviceAddress = signal.senderDeviceAddress,
+                            publicKeyBase64 = signal.senderPublicKeyBase64,
+                        )
+                        val chatId = repository.openOrCreatePeerChat(
+                            peerId = signal.senderId,
+                            peerName = peerName,
+                            deviceAddress = signal.senderDeviceAddress,
+                            peerPubKey = signal.senderPublicKeyBase64,
+                            preferIncomingDisplayName = true,
+                        )
+                        if (!RelayEngineHolder.isAppInForeground) {
+                            showRequestDecisionNotification(
+                                chatId = chatId,
+                                title = "Accepted • $peerName",
+                                body = "Tap to start chatting securely.",
+                                openRequestsTab = false,
+                                notificationId = REQUEST_NOTIFICATION_BASE + (signal.senderId.hashCode() and 0x0FFF),
+                            )
+                        }
+                    }
+
+                    PacketKind.CONNECT_REJECT -> {
+                        cancelRequestNotification(signal.senderId)
+                        requestStore.markRejected(
+                            peerId = signal.senderId,
+                            peerName = peerName,
+                            deviceAddress = signal.senderDeviceAddress,
+                            publicKeyBase64 = signal.senderPublicKeyBase64,
+                        )
+                        if (!RelayEngineHolder.isAppInForeground) {
+                            showRequestDecisionNotification(
+                                chatId = null,
+                                title = "Rejected • $peerName",
+                                body = "$peerName rejected your connection request.",
+                                openRequestsTab = true,
+                                notificationId = REQUEST_NOTIFICATION_BASE + (signal.senderId.hashCode() and 0x0FFF),
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -182,6 +326,18 @@ class RelayMeshService : Service() {
             engine.incomingCallSignals.collect { signal ->
                 when (signal.kind) {
                     PacketKind.CALL_INVITE -> {
+                        if (!requestStore.isAccepted(signal.senderId, signal.senderDeviceAddress)) {
+                            val profile = profileStore.profileFlow.first()
+                            repository.sendCallSignal(
+                                kind = PacketKind.CALL_REJECT,
+                                callId = signal.callId,
+                                senderId = profile.nodeId.ifBlank { profileStore.ensureNodeId() },
+                                senderName = profile.displayName.ifBlank { "OF Chat User" },
+                                recipientPeerId = signal.senderId,
+                                isVideo = signal.isVideoCall,
+                            )
+                            return@collect
+                        }
                         if (!RelayEngineHolder.isAppInForeground) {
                             showIncomingCallNotification(signal)
                         }
@@ -402,6 +558,100 @@ class RelayMeshService : Service() {
         nm?.notify(CALL_NOTIFICATION_ID, notif)
     }
 
+    private fun showConnectionRequestNotification(signal: RelayPacket) {
+        val peerName = signal.senderName.ifBlank { "OF Chat Peer" }
+        val reqCode = (signal.senderId.hashCode() and 0x0FFF)
+        val openRequestsIntent = PendingIntent.getActivity(
+            this,
+            600 + reqCode,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_OPEN_REQUESTS_TAB, true)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val acceptIntent = PendingIntent.getService(
+            this,
+            700 + reqCode,
+            Intent(this, RelayMeshService::class.java).apply {
+                action = ACTION_ACCEPT_REQUEST
+                putExtra(EXTRA_SENDER_ID, signal.senderId)
+                putExtra(EXTRA_SENDER_NAME, peerName)
+                putExtra(EXTRA_SENDER_KEY, signal.senderPublicKeyBase64)
+                putExtra(EXTRA_SENDER_ADDR, signal.senderDeviceAddress)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val rejectIntent = PendingIntent.getService(
+            this,
+            800 + reqCode,
+            Intent(this, RelayMeshService::class.java).apply {
+                action = ACTION_REJECT_REQUEST
+                putExtra(EXTRA_SENDER_ID, signal.senderId)
+                putExtra(EXTRA_SENDER_NAME, peerName)
+                putExtra(EXTRA_SENDER_KEY, signal.senderPublicKeyBase64)
+                putExtra(EXTRA_SENDER_ADDR, signal.senderDeviceAddress)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val notif = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("Connection Request")
+            .setContentText("$peerName wants to chat on OF Chat")
+            .setStyle(NotificationCompat.BigTextStyle().bigText("$peerName wants to connect and chat with you. Accept to allow messages and calls."))
+            .setAutoCancel(true)
+            .setCategory(NotificationCompat.CATEGORY_SOCIAL)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setContentIntent(openRequestsIntent)
+            .addAction(0, getString(R.string.notif_action_reject), rejectIntent)
+            .addAction(0, getString(R.string.notif_action_accept), acceptIntent)
+            .build()
+
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.notify(REQUEST_NOTIFICATION_BASE + reqCode, notif)
+    }
+
+    private fun showRequestDecisionNotification(
+        chatId: String?,
+        title: String,
+        body: String,
+        openRequestsTab: Boolean,
+        notificationId: Int,
+    ) {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (!chatId.isNullOrBlank()) putExtra(EXTRA_OPEN_CHAT_ID, chatId)
+            if (openRequestsTab) putExtra(EXTRA_OPEN_REQUESTS_TAB, true)
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            notificationId,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notif = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setContentIntent(pi)
+            .build()
+
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.notify(notificationId, notif)
+    }
+
+    private fun cancelRequestNotification(peerId: String) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.cancel(REQUEST_NOTIFICATION_BASE + (peerId.hashCode() and 0x0FFF))
+    }
+
     private fun cancelCallNotification() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         nm?.cancel(CALL_NOTIFICATION_ID)
@@ -466,13 +716,17 @@ class RelayMeshService : Service() {
         const val CALL_NOTIFICATION_ID = 4790
         const val CONNECTED_NOTIFICATION_ID = 4791
         const val MESSAGE_NOTIFICATION_BASE = 5000
+        const val REQUEST_NOTIFICATION_BASE = 6000
 
         const val ACTION_START = "com.example.p2p.action.START_RELAY"
         const val ACTION_DISCONNECT_AND_STOP = "com.example.p2p.action.DISCONNECT_STOP"
         const val ACTION_ACCEPT_CALL = "com.example.p2p.action.ACCEPT_CALL"
         const val ACTION_DECLINE_CALL = "com.example.p2p.action.DECLINE_CALL"
+        const val ACTION_ACCEPT_REQUEST = "com.example.p2p.action.ACCEPT_REQUEST"
+        const val ACTION_REJECT_REQUEST = "com.example.p2p.action.REJECT_REQUEST"
 
         const val EXTRA_OPEN_CHAT_ID = "extra_open_chat_id"
+        const val EXTRA_OPEN_REQUESTS_TAB = "extra_open_requests_tab"
         const val EXTRA_CALL_ID = "extra_call_id"
         const val EXTRA_SENDER_ID = "extra_sender_id"
         const val EXTRA_SENDER_NAME = "extra_sender_name"

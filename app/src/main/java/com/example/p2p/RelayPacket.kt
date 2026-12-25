@@ -14,6 +14,9 @@ object PacketKind {
     const val CALL_ACCEPT = "CALL_ACCEPT"
     const val CALL_REJECT = "CALL_REJECT"
     const val CALL_END = "CALL_END"
+    const val CONNECT_REQUEST = "CONNECT_REQUEST"
+    const val CONNECT_ACCEPT = "CONNECT_ACCEPT"
+    const val CONNECT_REJECT = "CONNECT_REJECT"
 }
 
 /**

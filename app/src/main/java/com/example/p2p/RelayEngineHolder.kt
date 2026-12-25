@@ -2,6 +2,7 @@ package com.example.p2p
 
 import android.content.Context
 import com.example.crypto.E2eeCryptoManager
+import com.example.data.ConnectionRequestStore
 import com.example.data.RelayRepository
 import com.example.data.db.AppDatabase
 import com.example.data.prefs.LocalProfileStore
@@ -9,7 +10,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * Application-scoped holder ensuring the ViewModel and [RelayMeshService] share the exact same
- * live [WifiDirectRelayEngine], [MediaStreamEngine], and Room-backed [RelayRepository].
+ * live [WifiDirectRelayEngine], [MediaStreamEngine], [ConnectionRequestStore], and Room-backed [RelayRepository].
  */
 object RelayEngineHolder {
 
@@ -29,10 +30,19 @@ object RelayEngineHolder {
     private var mediaEngineInstance: MediaStreamEngine? = null
 
     @Volatile
+    private var requestStoreInstance: ConnectionRequestStore? = null
+
+    @Volatile
     var isAppInForeground: Boolean = false
 
     @Volatile
+    var isRequestsTabVisible: Boolean = false
+
+    @Volatile
     var openChatIdFromNotification: MutableStateFlow<String?> = MutableStateFlow(null)
+
+    @Volatile
+    var openRequestsTabFromNotification: MutableStateFlow<Boolean> = MutableStateFlow(false)
 
     @Volatile
     var pendingCallAction: MutableStateFlow<Pair<RelayPacket, Boolean>?> = MutableStateFlow(null)
@@ -40,6 +50,13 @@ object RelayEngineHolder {
     fun getMediaEngine(): MediaStreamEngine {
         return mediaEngineInstance ?: synchronized(this) {
             mediaEngineInstance ?: MediaStreamEngine().also { mediaEngineInstance = it }
+        }
+    }
+
+    fun getRequestStore(context: Context): ConnectionRequestStore {
+        val appCtx = context.applicationContext
+        return requestStoreInstance ?: synchronized(this) {
+            requestStoreInstance ?: ConnectionRequestStore(appCtx).also { requestStoreInstance = it }
         }
     }
 

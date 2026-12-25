@@ -27,6 +27,8 @@
     <string name="notif_action_disconnect">Disconnect</string>
     <string name="notif_action_accept">Accept</string>
     <string name="notif_action_decline">Decline</string>
+    <string name="notif_action_reject">Reject</string>
+    <string name="cd_requests">Connection requests</string>
     <string name="developer_contact_title">Contact Developer</string>
     <string name="developer_contact_subtitle">ডেভেলপারের সাথে যোগাযোগ করুন • Facebook</string>
     <string name="developer_contact_url">https://www.facebook.com/SanyKhondoker</string>

@@ -107,6 +107,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.data.RequestStatus
 import com.example.data.db.ChatThreadEntity
 import com.example.data.db.DeliveryState
 import com.example.data.db.LinkType
@@ -142,6 +143,10 @@ fun ChatScreen(
     isPeerConnected: Boolean,
     isPeerConnecting: Boolean,
     isPeerTyping: Boolean = false,
+    approvalStatus: RequestStatus? = null,
+    onAcceptRequest: () -> Unit = {},
+    onRejectRequest: () -> Unit = {},
+    onSendRequest: () -> Unit = {},
     onComposerTextChanged: (String) -> Unit = {},
     onConnectPeer: () -> Unit,
     onDisconnectPeer: () -> Unit,
@@ -241,6 +246,12 @@ fun ChatScreen(
 
     val quickEmojis = remember { listOf("👍", "🔥", "😂", "✨", "❤️", "🚀", "🌊") }
     val emojiPreview = remember(composerText) { EmojiUtils.analyze(composerText) }
+    val isApproved = approvalStatus == RequestStatus.ACCEPTED
+    val canCall = isPeerConnected && isApproved
+
+    LaunchedEffect(isApproved) {
+        if (!isApproved) showAttachBar = false
+    }
 
     ObsidianGlassBackground(
         baseColor = palette.backgroundBase,
@@ -306,8 +317,12 @@ fun ChatScreen(
                         }
                     }
                     val subtitle = when {
+                        approvalStatus == RequestStatus.REJECTED -> "Request rejected"
+                        approvalStatus == RequestStatus.PENDING_INCOMING -> "Connection request — accept to chat"
+                        approvalStatus == RequestStatus.PENDING_OUTGOING -> "Pending approval…"
                         isPeerConnected && isPeerTyping -> "Typing…"
-                        isPeerConnected -> "Connected • Direct Wi-Fi P2P • E2EE"
+                        isPeerConnected && isApproved -> "Accepted • Direct Wi-Fi P2P • E2EE"
+                        isPeerConnected -> "Connected • Approval required"
                         isPeerConnecting -> "Connecting…"
                         else -> "Disconnected"
                     }
@@ -315,8 +330,11 @@ fun ChatScreen(
                         text = subtitle,
                         style = MaterialTheme.typography.labelSmall,
                         color = when {
+                            approvalStatus == RequestStatus.REJECTED -> StatusDanger
+                            approvalStatus == RequestStatus.PENDING_INCOMING ||
+                                approvalStatus == RequestStatus.PENDING_OUTGOING -> StatusWarning
                             isPeerConnected && isPeerTyping -> palette.accent
-                            isPeerConnected -> StatusReady
+                            isPeerConnected && isApproved -> StatusReady
                             isPeerConnecting -> StatusWarning
                             else -> StatusDanger
                         },
@@ -328,24 +346,26 @@ fun ChatScreen(
 
                 IconButton(
                     onClick = { onStartCall(false) },
+                    enabled = canCall,
                     modifier = Modifier.testTag("chat_audio_call_button"),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Call,
                         contentDescription = stringResource(R.string.cd_audio_call),
-                        tint = if (isPeerConnected) TextPrimary else TextTertiary,
+                        tint = if (canCall) TextPrimary else TextTertiary,
                         modifier = Modifier.size(21.dp),
                     )
                 }
 
                 IconButton(
                     onClick = { onStartCall(true) },
+                    enabled = canCall,
                     modifier = Modifier.testTag("chat_video_call_button"),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Videocam,
                         contentDescription = stringResource(R.string.cd_video_call),
-                        tint = if (isPeerConnected) TextPrimary else TextTertiary,
+                        tint = if (canCall) TextPrimary else TextTertiary,
                         modifier = Modifier.size(22.dp),
                     )
                 }
@@ -501,7 +521,7 @@ fun ChatScreen(
                 }
             }
 
-            AnimatedVisibility(visible = isPeerConnected) {
+            AnimatedVisibility(visible = isPeerConnected && isApproved) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -518,7 +538,7 @@ fun ChatScreen(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = "Connected directly",
+                        text = "Accepted • Connected directly",
                         style = MaterialTheme.typography.labelSmall,
                         color = StatusReady,
                         modifier = Modifier.weight(1f),
@@ -530,6 +550,102 @@ fun ChatScreen(
                         Icon(Icons.Rounded.LinkOff, null, tint = StatusWarning, modifier = Modifier.size(14.dp))
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("Disconnect", color = StatusWarning, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+
+            // Approval Gate Banner (blocks chat/calls until Accepted)
+            AnimatedVisibility(visible = !isApproved) {
+                val bannerTint = when (approvalStatus) {
+                    RequestStatus.REJECTED -> StatusDanger
+                    RequestStatus.PENDING_INCOMING, RequestStatus.PENDING_OUTGOING -> StatusWarning
+                    else -> palette.accent
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(bannerTint.copy(alpha = 0.14f))
+                        .border(0.5.dp, bannerTint.copy(alpha = 0.35f))
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (approvalStatus == RequestStatus.PENDING_OUTGOING) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = StatusWarning,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = when (approvalStatus) {
+                                    RequestStatus.PENDING_INCOMING -> "Connection Request"
+                                    RequestStatus.PENDING_OUTGOING -> "Pending Approval"
+                                    RequestStatus.REJECTED -> "Request Rejected"
+                                    else -> "Approval Required"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TextPrimary,
+                            )
+                            Text(
+                                text = when (approvalStatus) {
+                                    RequestStatus.PENDING_INCOMING -> "${chat.peerName} wants to chat. Accept to unlock messages."
+                                    RequestStatus.PENDING_OUTGOING -> "অ্যাকসেপ্ট না করা পর্যন্ত মেসেজ বা কল করা যাবে না"
+                                    RequestStatus.REJECTED -> "রিকোয়েস্ট রিজেক্ট করা হয়েছে — নতুন করে রিকোয়েস্ট পাঠান"
+                                    else -> "Send a connection request to start chatting."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary,
+                            )
+                        }
+                        if (approvalStatus == RequestStatus.REJECTED || approvalStatus == null) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Button(
+                                onClick = onSendRequest,
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = palette.accent,
+                                    contentColor = ObsidianBg,
+                                ),
+                                modifier = Modifier.testTag("chat_send_request_button"),
+                            ) {
+                                Text(
+                                    text = if (approvalStatus == RequestStatus.REJECTED) "Send Again" else "Send Request",
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+
+                    if (approvalStatus == RequestStatus.PENDING_INCOMING) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            TextButton(
+                                onClick = onRejectRequest,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("chat_reject_request_button"),
+                            ) {
+                                Text("Reject", color = StatusDanger, fontWeight = FontWeight.SemiBold)
+                            }
+                            Button(
+                                onClick = onAcceptRequest,
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = StatusReady,
+                                    contentColor = ObsidianBg,
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("chat_accept_request_button"),
+                            ) {
+                                Text("Accept", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
                     }
                 }
             }
@@ -636,7 +752,7 @@ fun ChatScreen(
                 )
             }
 
-            // Composer bar
+            // Composer bar (locked until connection request is Accepted)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -647,12 +763,13 @@ fun ChatScreen(
             ) {
                 IconButton(
                     onClick = { showAttachBar = !showAttachBar },
+                    enabled = isApproved,
                     modifier = Modifier.testTag("chat_attach_button"),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Add,
                         contentDescription = stringResource(R.string.cd_attach),
-                        tint = palette.accent,
+                        tint = if (isApproved) palette.accent else TextTertiary,
                     )
                 }
 
@@ -664,7 +781,19 @@ fun ChatScreen(
                         .border(0.7.dp, GlassHairline, RoundedCornerShape(22.dp))
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                 ) {
-                    if (isRecording) {
+                    if (!isApproved) {
+                        Text(
+                            text = when (approvalStatus) {
+                                RequestStatus.REJECTED -> "Request rejected — messaging locked"
+                                RequestStatus.PENDING_INCOMING -> "Accept request above to reply"
+                                else -> "Waiting for approval…"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextTertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else if (isRecording) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
                                 imageVector = Icons.Rounded.GraphicEq,
@@ -693,6 +822,7 @@ fun ChatScreen(
                                 composerText = it
                                 onComposerTextChanged(it)
                             },
+                            enabled = isApproved,
                             textStyle = MaterialTheme.typography.bodyLarge.copy(color = TextPrimary),
                             cursorBrush = SolidColor(palette.accent),
                             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
@@ -706,7 +836,7 @@ fun ChatScreen(
 
                 Spacer(modifier = Modifier.width(6.dp))
 
-                if (composerText.isNotBlank() && !isRecording) {
+                if (composerText.isNotBlank() && !isRecording && isApproved) {
                     Box(
                         modifier = Modifier
                             .size(48.dp)
@@ -733,9 +863,15 @@ fun ChatScreen(
                         modifier = Modifier
                             .size(48.dp)
                             .clip(CircleShape)
-                            .background(if (isRecording) StatusDanger else Color(0x1EFFFFFF))
+                            .background(
+                                when {
+                                    !isApproved -> Color(0x0DFFFFFF)
+                                    isRecording -> StatusDanger
+                                    else -> Color(0x1EFFFFFF)
+                                },
+                            )
                             .border(0.7.dp, GlassHairline, CircleShape)
-                            .clickable {
+                            .clickable(enabled = isApproved) {
                                 if (isRecording) {
                                     isRecording = false
                                     val saved = voiceRecorder.stopAndSave()
@@ -766,7 +902,11 @@ fun ChatScreen(
                             contentDescription = stringResource(
                                 if (isRecording) R.string.cd_stop_voice else R.string.cd_record_voice,
                             ),
-                            tint = if (isRecording) ObsidianBg else TextPrimary,
+                            tint = when {
+                                !isApproved -> TextTertiary
+                                isRecording -> ObsidianBg
+                                else -> TextPrimary
+                            },
                             modifier = Modifier.size(21.dp),
                         )
                     }

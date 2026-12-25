@@ -36,11 +36,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
-import androidx.compose.material.icons.outlined.Radar
+import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.ChatBubble
-import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -63,8 +65,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.ConnectionRequestItem
 import com.example.p2p.RelayEngineHolder
 import com.example.p2p.RelayMeshService
 import com.example.ui.MainTab
@@ -73,8 +77,8 @@ import com.example.ui.components.ObsidianGlassBackground
 import com.example.ui.screens.CallOverlayScreen
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.ChatsListScreen
-import com.example.ui.screens.DiscoverScreen
 import com.example.ui.screens.OnboardingScreen
+import com.example.ui.screens.RequestsScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.AccentIce
 import com.example.ui.theme.GlassHairline
@@ -125,6 +129,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleNotificationIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(RelayMeshService.EXTRA_OPEN_REQUESTS_TAB, false) == true) {
+            RelayEngineHolder.openRequestsTabFromNotification.value = true
+            intent.removeExtra(RelayMeshService.EXTRA_OPEN_REQUESTS_TAB)
+        }
         val chatId = intent?.getStringExtra(RelayMeshService.EXTRA_OPEN_CHAT_ID)
         if (!chatId.isNullOrBlank()) {
             RelayEngineHolder.openChatIdFromNotification.value = chatId
@@ -147,9 +155,15 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
     val remoteVideoFrame by viewModel.remoteVideoFrame.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val typingPeerIds by viewModel.typingPeerIds.collectAsStateWithLifecycle()
+    val connectionRequests by viewModel.connectionRequests.collectAsStateWithLifecycle()
+    val pendingRequestCount by viewModel.pendingRequestCount.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val localFingerprint = remember { viewModel.getLocalFingerprint() }
+
+    LaunchedEffect(currentTab, openChat) {
+        RelayEngineHolder.isRequestsTabVisible = (currentTab == MainTab.REQUESTS && openChat == null)
+    }
 
     LaunchedEffect(Unit) {
         viewModel.toastMessage.collect { msg ->
@@ -211,6 +225,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                 val chat = openChat!!
                 val peerConnected = remember(chat, p2pState) { viewModel.isChatPeerConnected(chat) }
                 val peerConnecting = remember(chat, p2pState) { viewModel.isChatPeerConnecting(chat) }
+                val approvalStatus = remember(chat, connectionRequests) { viewModel.getChatApprovalStatus(chat) }
                 val peerTyping = chat.peerId in typingPeerIds
                 ChatScreen(
                     chat = chat,
@@ -219,6 +234,17 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                     isPeerConnected = peerConnected,
                     isPeerConnecting = peerConnecting,
                     isPeerTyping = peerTyping,
+                    approvalStatus = approvalStatus,
+                    onAcceptRequest = { viewModel.acceptChatRequest(chat) },
+                    onRejectRequest = { viewModel.rejectChatRequest(chat) },
+                    onSendRequest = {
+                        viewModel.sendConnectionRequestForPeer(
+                            peerId = chat.peerId,
+                            peerName = chat.peerName,
+                            deviceAddress = chat.deviceAddress,
+                            publicKeyBase64 = chat.peerPublicKeyBase64,
+                        )
+                    },
                     onComposerTextChanged = { viewModel.onComposerTextChanged(it) },
                     onConnectPeer = { viewModel.connectToChatPeer(chat) },
                     onDisconnectPeer = { viewModel.disconnectPeer() },
@@ -261,7 +287,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                                         NavigationRailItem(
                                             selected = selected,
                                             onClick = { viewModel.selectTab(tab) },
-                                            icon = { TabIcon(tab, selected) },
+                                            icon = { TabIcon(tab, selected, pendingRequestCount) },
                                             label = { Text(tabLabel(tab)) },
                                             colors = NavigationRailItemDefaults.colors(
                                                 selectedIconColor = ObsidianBg,
@@ -281,6 +307,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                                         currentTab = currentTab,
                                         profile = loadedProfile,
                                         chats = chats,
+                                        connectionRequests = connectionRequests,
                                         searchQuery = searchQuery,
                                         gate = gate,
                                         p2pState = p2pState,
@@ -314,7 +341,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                                                 NavigationBarItem(
                                                     selected = selected,
                                                     onClick = { viewModel.selectTab(tab) },
-                                                    icon = { TabIcon(tab, selected) },
+                                                    icon = { TabIcon(tab, selected, pendingRequestCount) },
                                                     label = {
                                                         Text(
                                                             text = tabLabel(tab),
@@ -345,6 +372,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                                         currentTab = currentTab,
                                         profile = loadedProfile,
                                         chats = chats,
+                                        connectionRequests = connectionRequests,
                                         searchQuery = searchQuery,
                                         gate = gate,
                                         p2pState = p2pState,
@@ -378,6 +406,7 @@ private fun MainTabContent(
     currentTab: MainTab,
     profile: com.example.data.prefs.LocalProfile,
     chats: List<com.example.data.db.ChatThreadEntity>,
+    connectionRequests: List<ConnectionRequestItem>,
     searchQuery: String,
     gate: com.example.p2p.EnvironmentGateState,
     p2pState: com.example.p2p.P2pEngineState,
@@ -397,21 +426,35 @@ private fun MainTabContent(
                 searchQuery = searchQuery,
                 gate = gate,
                 p2pState = p2pState,
+                connectionRequests = connectionRequests,
                 onSearchChange = { viewModel.updateSearchQuery(it) },
                 onRefreshEnvironment = { viewModel.refreshEnvironment() },
                 onOpenChat = { viewModel.openChat(it) },
                 onAddPeer = { viewModel.addAndConnectPeer(it) },
-                onOpenDiscover = { viewModel.selectTab(MainTab.DISCOVER) },
+                onOpenDiscover = { viewModel.selectTab(MainTab.REQUESTS) },
                 typingPeerIds = typingPeerIds,
             )
 
-            MainTab.DISCOVER -> DiscoverScreen(
+            MainTab.REQUESTS -> RequestsScreen(
+                requests = connectionRequests,
                 gate = gate,
                 p2pState = p2pState,
                 onRefreshEnvironment = { viewModel.refreshEnvironment() },
                 onFindPeers = { viewModel.discoverPeers() },
-                onConnectPeer = { viewModel.addAndConnectPeer(it) },
-                onDisconnect = { viewModel.p2pEngine.disconnect() },
+                onAcceptRequest = { viewModel.acceptConnectionRequest(it) },
+                onRejectRequest = { viewModel.rejectConnectionRequest(it) },
+                onOpenAcceptedChat = { viewModel.openChatForRequest(it) },
+                onRetryRequest = {
+                    viewModel.sendConnectionRequestForPeer(
+                        peerId = it.peerId,
+                        peerName = it.peerName,
+                        deviceAddress = it.deviceAddress,
+                        publicKeyBase64 = it.publicKeyBase64,
+                    )
+                },
+                onRemoveRequest = { viewModel.removeRequest(it) },
+                onSendRequestToPeer = { viewModel.addAndConnectPeer(it) },
+                onDisconnect = { viewModel.disconnectPeer() },
             )
 
             MainTab.SETTINGS -> SettingsScreen(
@@ -429,17 +472,36 @@ private fun MainTabContent(
 }
 
 @Composable
-private fun TabIcon(tab: MainTab, selected: Boolean) {
+private fun TabIcon(tab: MainTab, selected: Boolean, pendingRequestCount: Int) {
     val icon = when (tab) {
         MainTab.CHATS -> if (selected) Icons.Rounded.ChatBubble else Icons.Outlined.ChatBubbleOutline
-        MainTab.DISCOVER -> if (selected) Icons.Rounded.Radar else Icons.Outlined.Radar
+        MainTab.REQUESTS -> if (selected) Icons.Rounded.Notifications else Icons.Outlined.Notifications
         MainTab.SETTINGS -> if (selected) Icons.Rounded.Settings else Icons.Outlined.Settings
     }
-    Icon(imageVector = icon, contentDescription = tabLabel(tab), modifier = Modifier.size(22.dp))
+    if (tab == MainTab.REQUESTS && pendingRequestCount > 0) {
+        BadgedBox(
+            badge = {
+                Badge(
+                    containerColor = Color(0xFFE53935),
+                    contentColor = Color.White,
+                    modifier = Modifier.testTag("requests_badge_count"),
+                ) {
+                    Text(
+                        text = if (pendingRequestCount > 9) "9+" else pendingRequestCount.toString(),
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            },
+        ) {
+            Icon(imageVector = icon, contentDescription = tabLabel(tab), modifier = Modifier.size(22.dp))
+        }
+    } else {
+        Icon(imageVector = icon, contentDescription = tabLabel(tab), modifier = Modifier.size(22.dp))
+    }
 }
 
 private fun tabLabel(tab: MainTab): String = when (tab) {
     MainTab.CHATS -> "Chats"
-    MainTab.DISCOVER -> "Discover"
+    MainTab.REQUESTS -> "Requests"
     MainTab.SETTINGS -> "Settings"
 }

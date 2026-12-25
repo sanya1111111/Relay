@@ -8,7 +8,10 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.crypto.E2eeCryptoManager
+import com.example.data.ConnectionRequestItem
+import com.example.data.ConnectionRequestStore
 import com.example.data.RelayRepository
+import com.example.data.RequestStatus
 import com.example.data.db.ChatThreadEntity
 import com.example.data.db.LinkType
 import com.example.data.db.MessageEntity
@@ -44,7 +47,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.UUID
 
-enum class MainTab { CHATS, DISCOVER, SETTINGS }
+enum class MainTab { CHATS, REQUESTS, SETTINGS }
 
 enum class CallPhase {
     OUTGOING_RINGING,
@@ -73,6 +76,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     val p2pEngine: WifiDirectRelayEngine = RelayEngineHolder.getEngine(application)
     private val mediaEngine: MediaStreamEngine = RelayEngineHolder.getMediaEngine()
     private val repository: RelayRepository = RelayEngineHolder.getRepository(application)
+    val requestStore: ConnectionRequestStore = RelayEngineHolder.getRequestStore(application)
 
     val profile: StateFlow<LocalProfile?> = repository.profileFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
@@ -80,6 +84,12 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     val chats: StateFlow<List<ChatThreadEntity>> = repository.chatsFlow
         .map { list -> list.filter { it.chatId != RelayRepository.LEGACY_SELF_CHAT_ID } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val connectionRequests: StateFlow<List<ConnectionRequestItem>> = requestStore.requests
+
+    val pendingRequestCount: StateFlow<Int> = requestStore.requests
+        .map { list -> list.count { it.status == RequestStatus.PENDING_INCOMING } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
 
     val p2pState: StateFlow<P2pEngineState> = p2pEngine.state
     val remoteVideoFrame: StateFlow<Bitmap?> = mediaEngine.remoteVideoFrame
@@ -186,6 +196,32 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        // Open Requests tab requested by tapping a connection request notification
+        viewModelScope.launch {
+            RelayEngineHolder.openRequestsTabFromNotification.collect { shouldOpen ->
+                if (shouldOpen) {
+                    RelayEngineHolder.openRequestsTabFromNotification.value = false
+                    closeChat()
+                    _currentTab.value = MainTab.REQUESTS
+                }
+            }
+        }
+
+        // Surface in-app toast feedback for live Accepted / Rejected updates
+        viewModelScope.launch {
+            p2pEngine.incomingConnectionSignals.collect { signal ->
+                val name = signal.senderName.ifBlank { "OF Chat Peer" }
+                when (signal.kind) {
+                    PacketKind.CONNECT_REQUEST ->
+                        _toastMessage.tryEmit("Connection request from $name")
+                    PacketKind.CONNECT_ACCEPT ->
+                        _toastMessage.tryEmit("Accepted! You can now chat with $name.")
+                    PacketKind.CONNECT_REJECT ->
+                        _toastMessage.tryEmit("$name rejected your connection request.")
+                }
+            }
+        }
+
         // Handle call accepted from background heads-up notification action
         viewModelScope.launch {
             RelayEngineHolder.pendingCallAction.collect { action ->
@@ -230,6 +266,9 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun handleCallSignal(signal: RelayPacket) {
         when (signal.kind) {
             PacketKind.CALL_INVITE -> {
+                if (!requestStore.isAccepted(signal.senderId, signal.senderDeviceAddress)) {
+                    return
+                }
                 val active = _activeCall.value
                 if (active?.callId == signal.callId) return
                 if (active != null) {
@@ -308,6 +347,136 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
 
     fun isChatPeerConnecting(chat: ChatThreadEntity): Boolean =
         p2pEngine.isPeerConnecting(chat.peerId, chat.deviceAddress)
+
+    fun getChatApprovalStatus(chat: ChatThreadEntity): RequestStatus? =
+        requestStore.getStatus(chat.peerId, chat.deviceAddress)
+
+    fun isChatApproved(chat: ChatThreadEntity): Boolean =
+        requestStore.isAccepted(chat.peerId, chat.deviceAddress)
+
+    fun acceptConnectionRequest(item: ConnectionRequestItem) {
+        val nm = getApplication<Application>().getSystemService(android.content.Context.NOTIFICATION_SERVICE)
+            as? android.app.NotificationManager
+        nm?.cancel(RelayMeshService.REQUEST_NOTIFICATION_BASE + (item.peerId.hashCode() and 0x0FFF))
+
+        requestStore.markAccepted(
+            peerId = item.peerId,
+            peerName = item.peerName,
+            deviceAddress = item.deviceAddress,
+            publicKeyBase64 = item.publicKeyBase64,
+        )
+        viewModelScope.launch {
+            p2pEngine.sendConnectionSignalSuspend(PacketKind.CONNECT_ACCEPT, item.peerId)
+            val chatId = repository.openOrCreatePeerChat(
+                peerId = item.peerId,
+                peerName = item.peerName,
+                deviceAddress = item.deviceAddress,
+                peerPubKey = item.publicKeyBase64,
+                preferIncomingDisplayName = true,
+            )
+            _toastMessage.tryEmit("Accepted ${item.peerName}. Chat unlocked.")
+            _currentTab.value = MainTab.CHATS
+            openChat(chatId)
+        }
+    }
+
+    fun rejectConnectionRequest(item: ConnectionRequestItem) {
+        val nm = getApplication<Application>().getSystemService(android.content.Context.NOTIFICATION_SERVICE)
+            as? android.app.NotificationManager
+        nm?.cancel(RelayMeshService.REQUEST_NOTIFICATION_BASE + (item.peerId.hashCode() and 0x0FFF))
+
+        requestStore.markRejected(
+            peerId = item.peerId,
+            peerName = item.peerName,
+            deviceAddress = item.deviceAddress,
+            publicKeyBase64 = item.publicKeyBase64,
+        )
+        viewModelScope.launch {
+            p2pEngine.sendConnectionSignalSuspend(PacketKind.CONNECT_REJECT, item.peerId)
+            _toastMessage.tryEmit("Rejected request from ${item.peerName}.")
+        }
+    }
+
+    fun acceptChatRequest(chat: ChatThreadEntity) {
+        val item = requestStore.findForPeer(chat.peerId, chat.deviceAddress)
+            ?: ConnectionRequestItem(
+                peerId = chat.peerId,
+                peerName = chat.peerName,
+                deviceAddress = chat.deviceAddress,
+                publicKeyBase64 = chat.peerPublicKeyBase64,
+                status = RequestStatus.PENDING_INCOMING,
+            )
+        acceptConnectionRequest(item)
+    }
+
+    fun rejectChatRequest(chat: ChatThreadEntity) {
+        val item = requestStore.findForPeer(chat.peerId, chat.deviceAddress)
+            ?: ConnectionRequestItem(
+                peerId = chat.peerId,
+                peerName = chat.peerName,
+                deviceAddress = chat.deviceAddress,
+                publicKeyBase64 = chat.peerPublicKeyBase64,
+                status = RequestStatus.PENDING_INCOMING,
+            )
+        rejectConnectionRequest(item)
+    }
+
+    fun sendConnectionRequestForPeer(
+        peerId: String,
+        peerName: String,
+        deviceAddress: String,
+        publicKeyBase64: String = "",
+    ) {
+        refreshEnvironment()
+        val gate = _environmentGate.value
+        if (!gate.isReadyForDiscovery) {
+            _toastMessage.tryEmit("Turn on ${gate.missingItems.joinToString(", ")} first.")
+            return
+        }
+        RelayMeshService.start(getApplication())
+
+        requestStore.upsertOutgoingRequest(
+            peerId = peerId,
+            peerName = peerName,
+            deviceAddress = deviceAddress,
+            publicKeyBase64 = publicKeyBase64,
+        )
+
+        if (p2pEngine.isPeerCurrentlyConnected(peerId, deviceAddress)) {
+            viewModelScope.launch {
+                val sent = p2pEngine.sendConnectionSignalSuspend(PacketKind.CONNECT_REQUEST, peerId)
+                _toastMessage.tryEmit(
+                    if (sent) "Connection request sent to $peerName." else "Not connected — tap Reconnect first.",
+                )
+            }
+        } else {
+            val realAddr = deviceAddress.takeIf { it.isNotBlank() && it != RelayRepository.PLACEHOLDER_MAC }
+            val live = p2pState.value.discoveredPeers.firstOrNull { peer ->
+                (realAddr != null && peer.deviceAddress.equals(realAddr, ignoreCase = true)) ||
+                    peer.deviceName.equals(peerName, ignoreCase = true)
+            }
+            p2pEngine.reconnect(live?.deviceAddress ?: realAddr.orEmpty(), peerName)
+            _toastMessage.tryEmit("Sending connection request to $peerName…")
+        }
+    }
+
+    fun openChatForRequest(item: ConnectionRequestItem) {
+        viewModelScope.launch {
+            val chatId = repository.openOrCreatePeerChat(
+                peerId = item.peerId,
+                peerName = item.peerName,
+                deviceAddress = item.deviceAddress,
+                peerPubKey = item.publicKeyBase64,
+                preferIncomingDisplayName = true,
+            )
+            _currentTab.value = MainTab.CHATS
+            openChat(chatId)
+        }
+    }
+
+    fun removeRequest(peerId: String) {
+        requestStore.remove(peerId)
+    }
 
     fun disconnectPeer() {
         if (_activeCall.value != null) {
@@ -407,17 +576,28 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     fun addAndConnectPeer(peer: DiscoveredPeer) {
         refreshEnvironment()
         RelayMeshService.start(getApplication())
-        viewModelScope.launch {
-            if (!peer.isConnected) {
-                p2pEngine.connectToPeer(peer.deviceAddress, peer.deviceName)
+        val tempPeerId = "p2p_${peer.deviceAddress.replace(":", "")}"
+        val existingStatus = requestStore.getStatus(tempPeerId, peer.deviceAddress)
+        if (existingStatus == RequestStatus.ACCEPTED) {
+            viewModelScope.launch {
+                if (!peer.isConnected) {
+                    p2pEngine.connectToPeer(peer.deviceAddress, peer.deviceName)
+                }
+                val chatId = repository.openOrCreatePeerChat(
+                    peerId = tempPeerId,
+                    peerName = peer.deviceName,
+                    deviceAddress = peer.deviceAddress,
+                )
+                openChat(chatId)
             }
-            val chatId = repository.openOrCreatePeerChat(
-                peerId = "p2p_${peer.deviceAddress.replace(":", "")}",
-                peerName = peer.deviceName,
-                deviceAddress = peer.deviceAddress,
-            )
-            openChat(chatId)
+            return
         }
+        sendConnectionRequestForPeer(
+            peerId = tempPeerId,
+            peerName = peer.deviceName,
+            deviceAddress = peer.deviceAddress,
+        )
+        _currentTab.value = MainTab.REQUESTS
     }
 
     fun openPeerChat(peer: DiscoveredPeer) {
@@ -502,7 +682,21 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun requireChatApprovedOrToast(): Boolean {
+        val chat = openChat.value ?: return false
+        val status = getChatApprovalStatus(chat)
+        if (status == RequestStatus.ACCEPTED) return true
+        val msg = when (status) {
+            RequestStatus.REJECTED -> "Request was rejected. Send a new request to chat."
+            RequestStatus.PENDING_INCOMING -> "Accept the connection request first to send messages."
+            else -> "Waiting for ${chat.peerName} to accept your request."
+        }
+        _toastMessage.tryEmit(msg)
+        return false
+    }
+
     fun sendText(text: String) {
+        if (!requireChatApprovedOrToast()) return
         localTypingIdleJob?.cancel()
         if (localTypingActive) sendLocalTypingImmediate(false)
         val chatId = _openChatId.value ?: return
@@ -521,6 +715,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun sendPickedImage(uri: Uri) {
+        if (!requireChatApprovedOrToast()) return
         val chatId = _openChatId.value ?: return
         val p = profile.value ?: return
         viewModelScope.launch {
@@ -544,6 +739,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun sendPickedFile(uri: Uri) {
+        if (!requireChatApprovedOrToast()) return
         val chatId = _openChatId.value ?: return
         val p = profile.value ?: return
         viewModelScope.launch {
@@ -567,6 +763,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun sendVoiceNote(uri: String, displayName: String, durationSec: Int) {
+        if (!requireChatApprovedOrToast()) return
         val chatId = _openChatId.value ?: return
         val p = profile.value ?: return
         viewModelScope.launch {
@@ -586,6 +783,14 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startCall(chat: ChatThreadEntity, isVideo: Boolean) {
+        if (!isChatApproved(chat)) {
+            val status = getChatApprovalStatus(chat)
+            _toastMessage.tryEmit(
+                if (status == RequestStatus.REJECTED) "Request was rejected. Cannot call."
+                else "Accept the connection request first to call.",
+            )
+            return
+        }
         if (!isChatPeerConnected(chat)) {
             _toastMessage.tryEmit("Disconnected — tap Reconnect first.")
             return

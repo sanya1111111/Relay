@@ -111,6 +111,9 @@ class WifiDirectRelayEngine(private val context: Context) {
     private val _incomingCallSignals = MutableSharedFlow<RelayPacket>(extraBufferCapacity = 32)
     val incomingCallSignals: SharedFlow<RelayPacket> = _incomingCallSignals.asSharedFlow()
 
+    private val _incomingConnectionSignals = MutableSharedFlow<RelayPacket>(extraBufferCapacity = 32)
+    val incomingConnectionSignals: SharedFlow<RelayPacket> = _incomingConnectionSignals.asSharedFlow()
+
     private val _peerHandshakes = MutableSharedFlow<PeerHandshake>(extraBufferCapacity = 16)
     val peerHandshakes: SharedFlow<PeerHandshake> = _peerHandshakes.asSharedFlow()
 
@@ -178,6 +181,7 @@ class WifiDirectRelayEngine(private val context: Context) {
     private var pendingTargetName: String? = null
     private var pendingAutoConnectAddress: String? = null
     private var pendingAutoConnectName: String? = null
+    private val initiatedConnectByUs = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private var localNodeId: String = ""
     private var localDisplayName: String = "OF Chat User"
@@ -288,6 +292,26 @@ class WifiDirectRelayEngine(private val context: Context) {
         val gate = EnvironmentMonitor.check(appContext)
         if (!gate.requiredPermissionsGranted || !gate.wifiEnabled) return
         runCatching { mgr.startListening(ch, null) }
+    }
+
+    fun consumeConnectInitiatedByUs(): Boolean = initiatedConnectByUs.getAndSet(false)
+
+    suspend fun sendConnectionSignalSuspend(
+        kind: String,
+        recipientPeerId: String = "DIRECT",
+    ): Boolean {
+        val packet = RelayPacket(
+            packetId = "req_${UUID.randomUUID().toString().take(8)}",
+            kind = kind,
+            senderId = localNodeId,
+            senderName = localDisplayName,
+            senderPublicKeyBase64 = localPublicKeyBase64,
+            senderDeviceAddress = localDeviceAddress,
+            recipientId = recipientPeerId,
+            hopCount = 1,
+            ttl = 1,
+        )
+        return transmitPacket(packet)
     }
 
     fun sendTyping(isTyping: Boolean) {
@@ -567,6 +591,7 @@ class WifiDirectRelayEngine(private val context: Context) {
      */
     fun reconnect(deviceAddress: String, deviceName: String) {
         if (_state.value.isConnected && activeSession?.closed == false) return
+        initiatedConnectByUs.set(true)
         val st = _state.value
         if (st.groupFormed && !st.groupOwnerAddress.isNullOrBlank()) {
             _state.value = st.copy(
@@ -629,6 +654,7 @@ class WifiDirectRelayEngine(private val context: Context) {
         val resolvedName = livePeer?.deviceName?.ifBlank { deviceName } ?: deviceName
         val wasStuckInvited = livePeer?.statusLabel == "Invited" || _state.value.isConnecting
 
+        initiatedConnectByUs.set(true)
         pendingAutoConnectAddress = null
         pendingAutoConnectName = null
         pendingTargetAddress = resolvedAddress
@@ -849,6 +875,7 @@ class WifiDirectRelayEngine(private val context: Context) {
         connectingTimeoutJob = null
         heartbeatJob?.cancel()
         heartbeatJob = null
+        initiatedConnectByUs.set(false)
         pendingTargetAddress = null
         pendingTargetName = null
         pendingAutoConnectAddress = null
@@ -1104,6 +1131,15 @@ class WifiDirectRelayEngine(private val context: Context) {
             -> {
                 val isNew = synchronized(seenPackets) { seenPackets.add(packet.packetId) }
                 if (isNew) _incomingCallSignals.tryEmit(packet)
+                return
+            }
+
+            PacketKind.CONNECT_REQUEST,
+            PacketKind.CONNECT_ACCEPT,
+            PacketKind.CONNECT_REJECT,
+            -> {
+                val isNew = synchronized(seenPackets) { seenPackets.add(packet.packetId) }
+                if (isNew) _incomingConnectionSignals.tryEmit(packet)
                 return
             }
         }
