@@ -39,6 +39,8 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -103,6 +105,14 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     private val _toastMessage = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val toastMessage: SharedFlow<String> = _toastMessage.asSharedFlow()
 
+    private val _typingPeerIds = MutableStateFlow<Set<String>>(emptySet())
+    val typingPeerIds: StateFlow<Set<String>> = _typingPeerIds.asStateFlow()
+
+    private val typingTimeoutJobs = mutableMapOf<String, Job>()
+    private var localTypingActive = false
+    private var lastTypingSentMillis = 0L
+    private var localTypingIdleJob: Job? = null
+
     val openChat: StateFlow<ChatThreadEntity?> = _openChatId
         .flatMapLatest { id -> if (id == null) flowOf(null) else repository.observeChat(id) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
@@ -129,6 +139,39 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             p2pEngine.incomingCallSignals.collect { signal ->
                 handleCallSignal(signal)
+            }
+        }
+
+        // Listen for live peer typing status with 4s auto-clear safety timer
+        viewModelScope.launch {
+            p2pEngine.incomingTyping.collect { (senderId, isTyping) ->
+                typingTimeoutJobs.remove(senderId)?.cancel()
+                if (isTyping) {
+                    _typingPeerIds.value = _typingPeerIds.value + senderId
+                    typingTimeoutJobs[senderId] = viewModelScope.launch {
+                        delay(4_000L)
+                        _typingPeerIds.value = _typingPeerIds.value - senderId
+                    }
+                } else {
+                    _typingPeerIds.value = _typingPeerIds.value - senderId
+                }
+            }
+        }
+
+        // Clear typing indicators immediately when a real message arrives or connection drops
+        viewModelScope.launch {
+            p2pEngine.incomingPackets.collect { packet ->
+                typingTimeoutJobs.remove(packet.senderId)?.cancel()
+                _typingPeerIds.value = _typingPeerIds.value - packet.senderId
+            }
+        }
+        viewModelScope.launch {
+            p2pEngine.state.collect { st ->
+                if (!st.isConnected && _typingPeerIds.value.isNotEmpty()) {
+                    typingTimeoutJobs.values.forEach { it.cancel() }
+                    typingTimeoutJobs.clear()
+                    _typingPeerIds.value = emptySet()
+                }
             }
         }
 
@@ -175,6 +218,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                                 peerHost = host,
                                 enableVideo = packet.isVideoCall,
                                 localBindIp = p2pEngine.getLocalP2pIp(),
+                                context = getApplication(),
                             )
                         }
                     }
@@ -233,6 +277,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                             peerHost = host,
                             enableVideo = current.isVideo,
                             localBindIp = p2pEngine.getLocalP2pIp(),
+                            context = getApplication(),
                         )
                     } else {
                         _toastMessage.tryEmit("Call accepted, waiting for peer media route…")
@@ -353,17 +398,10 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
             (realAddr != null && peer.deviceAddress.equals(realAddr, ignoreCase = true)) ||
                 peer.deviceName.equals(chat.peerName, ignoreCase = true)
         }
-        val targetAddr = realAddr ?: matchingDiscovered?.deviceAddress
-        if (!targetAddr.isNullOrBlank()) {
-            p2pEngine.reconnect(targetAddr, chat.peerName)
-            _toastMessage.tryEmit("Connecting to ${chat.peerName}…")
-        } else if (p2pState.value.groupFormed) {
-            p2pEngine.reconnect("", chat.peerName)
-            _toastMessage.tryEmit("Reconnecting to ${chat.peerName}…")
-        } else {
-            p2pEngine.discoverPeers()
-            _toastMessage.tryEmit("Scanning nearby for ${chat.peerName}…")
-        }
+        // Prefer freshly discovered live MAC (Android 10+ randomizes Wi-Fi Direct MACs per session!)
+        val targetAddr = matchingDiscovered?.deviceAddress ?: realAddr.orEmpty()
+        p2pEngine.reconnect(targetAddr, chat.peerName)
+        _toastMessage.tryEmit("Sending pairing request to ${chat.peerName}…")
     }
 
     fun addAndConnectPeer(peer: DiscoveredPeer) {
@@ -401,11 +439,35 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun closeChat() {
+        sendLocalTypingImmediate(false)
         val current = _openChatId.value
         if (current != null) {
             _unlockedChatIds.value = _unlockedChatIds.value - current
         }
         _openChatId.value = null
+    }
+
+    fun onComposerTextChanged(text: String) {
+        if (text.isBlank()) {
+            localTypingIdleJob?.cancel()
+            if (localTypingActive) sendLocalTypingImmediate(false)
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (!localTypingActive || now - lastTypingSentMillis > 1_800L) {
+            sendLocalTypingImmediate(true)
+        }
+        localTypingIdleJob?.cancel()
+        localTypingIdleJob = viewModelScope.launch {
+            delay(2_800L)
+            if (localTypingActive) sendLocalTypingImmediate(false)
+        }
+    }
+
+    private fun sendLocalTypingImmediate(isTyping: Boolean) {
+        localTypingActive = isTyping
+        lastTypingSentMillis = System.currentTimeMillis()
+        p2pEngine.sendTyping(isTyping)
     }
 
     fun unlockChatWithPin(chat: ChatThreadEntity, pin: String): Boolean {
@@ -441,6 +503,8 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun sendText(text: String) {
+        localTypingIdleJob?.cancel()
+        if (localTypingActive) sendLocalTypingImmediate(false)
         val chatId = _openChatId.value ?: return
         val p = profile.value ?: return
         viewModelScope.launch {
@@ -581,6 +645,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                     peerHost = host,
                     enableVideo = call.isVideo,
                     localBindIp = p2pEngine.getLocalP2pIp(),
+                    context = getApplication(),
                 )
             }
         }

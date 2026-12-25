@@ -8,6 +8,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -136,6 +141,8 @@ fun ChatScreen(
     isUnlocked: Boolean,
     isPeerConnected: Boolean,
     isPeerConnecting: Boolean,
+    isPeerTyping: Boolean = false,
+    onComposerTextChanged: (String) -> Unit = {},
     onConnectPeer: () -> Unit,
     onDisconnectPeer: () -> Unit,
     onBack: () -> Unit,
@@ -299,6 +306,7 @@ fun ChatScreen(
                         }
                     }
                     val subtitle = when {
+                        isPeerConnected && isPeerTyping -> "Typing…"
                         isPeerConnected -> "Connected • Direct Wi-Fi P2P • E2EE"
                         isPeerConnecting -> "Connecting…"
                         else -> "Disconnected"
@@ -307,10 +315,12 @@ fun ChatScreen(
                         text = subtitle,
                         style = MaterialTheme.typography.labelSmall,
                         color = when {
+                            isPeerConnected && isPeerTyping -> palette.accent
                             isPeerConnected -> StatusReady
                             isPeerConnecting -> StatusWarning
                             else -> StatusDanger
                         },
+                        fontWeight = if (isPeerConnected && isPeerTyping) FontWeight.SemiBold else FontWeight.Normal,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -547,6 +557,11 @@ fun ChatScreen(
                         },
                     )
                 }
+                if (isPeerConnected && isPeerTyping) {
+                    item(key = "typing_indicator") {
+                        TypingIndicatorBubble(palette = palette)
+                    }
+                }
             }
 
             // Expandable Attach / Quick Jumbo Emoji Bar
@@ -674,7 +689,10 @@ fun ChatScreen(
                         }
                         BasicTextField(
                             value = composerText,
-                            onValueChange = { composerText = it },
+                            onValueChange = {
+                                composerText = it
+                                onComposerTextChanged(it)
+                            },
                             textStyle = MaterialTheme.typography.bodyLarge.copy(color = TextPrimary),
                             cursorBrush = SolidColor(palette.accent),
                             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
@@ -697,6 +715,7 @@ fun ChatScreen(
                             .clickable {
                                 val text = composerText
                                 composerText = ""
+                                onComposerTextChanged("")
                                 onSendText(text)
                             }
                             .testTag("chat_send_button"),
@@ -1195,3 +1214,52 @@ private fun ChatLockConfigDialog(
         },
     )
 }
+
+@Composable
+private fun TypingIndicatorBubble(palette: ChatThemePalette) {
+    val transition = rememberInfiniteTransition(label = "typing_dots")
+    val dot1 by transition.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(520), RepeatMode.Reverse),
+        label = "d1",
+    )
+    val dot2 by transition.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(520, delayMillis = 160), RepeatMode.Reverse),
+        label = "d2",
+    )
+    val dot3 by transition.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(520, delayMillis = 320), RepeatMode.Reverse),
+        label = "d3",
+    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Start,
+    ) {
+        val bubbleShape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 6.dp, bottomEnd = 20.dp)
+        Row(
+            modifier = Modifier
+                .clip(bubbleShape)
+                .background(palette.incomingBubble)
+                .border(0.75.dp, palette.incomingBorder, bubbleShape)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            listOf(dot1, dot2, dot3).forEach { alpha ->
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(palette.accent.copy(alpha = alpha)),
+                )
+            }
+        }
+    }
+}
+

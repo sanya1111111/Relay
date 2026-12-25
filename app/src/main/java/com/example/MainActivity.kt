@@ -146,6 +146,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
     val activeCall by viewModel.activeCall.collectAsStateWithLifecycle()
     val remoteVideoFrame by viewModel.remoteVideoFrame.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val typingPeerIds by viewModel.typingPeerIds.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val localFingerprint = remember { viewModel.getLocalFingerprint() }
@@ -210,12 +211,15 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                 val chat = openChat!!
                 val peerConnected = remember(chat, p2pState) { viewModel.isChatPeerConnected(chat) }
                 val peerConnecting = remember(chat, p2pState) { viewModel.isChatPeerConnecting(chat) }
+                val peerTyping = chat.peerId in typingPeerIds
                 ChatScreen(
                     chat = chat,
                     messages = openChatMessages,
                     isUnlocked = chat.chatId in unlockedChatIds,
                     isPeerConnected = peerConnected,
                     isPeerConnecting = peerConnecting,
+                    isPeerTyping = peerTyping,
+                    onComposerTextChanged = { viewModel.onComposerTextChanged(it) },
                     onConnectPeer = { viewModel.connectToChatPeer(chat) },
                     onDisconnectPeer = { viewModel.disconnectPeer() },
                     onBack = { viewModel.closeChat() },
@@ -280,6 +284,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                                         searchQuery = searchQuery,
                                         gate = gate,
                                         p2pState = p2pState,
+                                        typingPeerIds = typingPeerIds,
                                         localFingerprint = localFingerprint,
                                         viewModel = viewModel,
                                     )
@@ -343,6 +348,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                                         searchQuery = searchQuery,
                                         gate = gate,
                                         p2pState = p2pState,
+                                        typingPeerIds = typingPeerIds,
                                         localFingerprint = localFingerprint,
                                         viewModel = viewModel,
                                     )
@@ -375,6 +381,7 @@ private fun MainTabContent(
     searchQuery: String,
     gate: com.example.p2p.EnvironmentGateState,
     p2pState: com.example.p2p.P2pEngineState,
+    typingPeerIds: Set<String>,
     localFingerprint: String,
     viewModel: RelayViewModel,
 ) {
@@ -395,6 +402,7 @@ private fun MainTabContent(
                 onOpenChat = { viewModel.openChat(it) },
                 onAddPeer = { viewModel.addAndConnectPeer(it) },
                 onOpenDiscover = { viewModel.selectTab(MainTab.DISCOVER) },
+                typingPeerIds = typingPeerIds,
             )
 
             MainTab.DISCOVER -> DiscoverScreen(

@@ -7,6 +7,7 @@ object PacketKind {
     const val HELLO = "HELLO"
     const val PING = "PING"
     const val PONG = "PONG"
+    const val TYPING = "TYPING"
     const val CHAT = "CHAT"
     const val ACK = "ACK"
     const val CALL_INVITE = "CALL_INVITE"
@@ -40,6 +41,7 @@ data class RelayPacket(
     val hopCount: Int = 1,
     val ttl: Int = 4,
     val visitedNodes: List<String> = emptyList(),
+    val isTyping: Boolean = false,
     val timestampMillis: Long = System.currentTimeMillis(),
 ) {
     fun toJsonLine(): String {
@@ -63,6 +65,7 @@ data class RelayPacket(
             put("hopCount", hopCount)
             put("ttl", ttl)
             put("visitedNodes", JSONArray(visitedNodes))
+            put("isTyping", isTyping)
             put("timestampMillis", timestampMillis)
         }
         return obj.toString() + "\n"
@@ -95,6 +98,7 @@ data class RelayPacket(
                 hopCount = obj.optInt("hopCount", 1),
                 ttl = obj.optInt("ttl", 4),
                 visitedNodes = visited,
+                isTyping = obj.optBoolean("isTyping", false),
                 timestampMillis = obj.optLong("timestampMillis", System.currentTimeMillis()),
             )
         }.getOrNull()

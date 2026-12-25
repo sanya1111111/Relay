@@ -92,6 +92,7 @@ fun ChatsListScreen(
     onOpenChat: (String) -> Unit,
     onAddPeer: (DiscoveredPeer) -> Unit,
     onOpenDiscover: () -> Unit,
+    typingPeerIds: Set<String> = emptySet(),
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -414,6 +415,7 @@ fun ChatsListScreen(
                     chat = chat,
                     isConnected = connected,
                     isConnecting = connecting,
+                    isTyping = connected && chat.peerId in typingPeerIds,
                     onClick = { onOpenChat(chat.chatId) },
                 )
             }
@@ -473,6 +475,7 @@ private fun ChatThreadCard(
     chat: ChatThreadEntity,
     isConnected: Boolean,
     isConnecting: Boolean,
+    isTyping: Boolean,
     onClick: () -> Unit,
 ) {
     val palette = ChatThemes.byId(chat.themeId)
@@ -538,9 +541,14 @@ private fun ChatThreadCard(
                         Spacer(modifier = Modifier.width(5.dp))
                     }
                     Text(
-                        text = if (chat.lockEnabled) "Locked conversation" else chat.lastMessagePreview,
+                        text = when {
+                            isTyping -> "Typing…"
+                            chat.lockEnabled -> "Locked conversation"
+                            else -> chat.lastMessagePreview
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondary,
+                        color = if (isTyping) palette.accent else TextSecondary,
+                        fontWeight = if (isTyping) FontWeight.SemiBold else FontWeight.Normal,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),

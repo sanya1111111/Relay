@@ -117,6 +117,9 @@ class WifiDirectRelayEngine(private val context: Context) {
     private val _deliveredAcks = MutableSharedFlow<String>(extraBufferCapacity = 64)
     val deliveredAcks: SharedFlow<String> = _deliveredAcks.asSharedFlow()
 
+    private val _incomingTyping = MutableSharedFlow<Pair<String, Boolean>>(extraBufferCapacity = 16)
+    val incomingTyping: SharedFlow<Pair<String, Boolean>> = _incomingTyping.asSharedFlow()
+
     private val seenPackets: MutableSet<String> = Collections.newSetFromMap(
         object : LinkedHashMap<String, Boolean>(256, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean =
@@ -173,6 +176,8 @@ class WifiDirectRelayEngine(private val context: Context) {
     private var callActive: Boolean = false
     private var pendingTargetAddress: String? = null
     private var pendingTargetName: String? = null
+    private var pendingAutoConnectAddress: String? = null
+    private var pendingAutoConnectName: String? = null
 
     private var localNodeId: String = ""
     private var localDisplayName: String = "OF Chat User"
@@ -270,8 +275,39 @@ class WifiDirectRelayEngine(private val context: Context) {
         }
 
         ensureSocketServerRunning()
+        enableListenModeIfSupported()
         startContinuousScanning()
         requestConnectionInfo()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun enableListenModeIfSupported() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val mgr = manager ?: return
+        val ch = channel ?: return
+        val gate = EnvironmentMonitor.check(appContext)
+        if (!gate.requiredPermissionsGranted || !gate.wifiEnabled) return
+        runCatching { mgr.startListening(ch, null) }
+    }
+
+    fun sendTyping(isTyping: Boolean) {
+        val session = activeSession ?: return
+        if (session.closed || !_state.value.isConnected) return
+        scope.launch {
+            session.writePacket(
+                RelayPacket(
+                    packetId = "typ_${UUID.randomUUID().toString().take(6)}",
+                    kind = PacketKind.TYPING,
+                    senderId = localNodeId,
+                    senderName = localDisplayName,
+                    senderPublicKeyBase64 = localPublicKeyBase64,
+                    recipientId = "DIRECT",
+                    isTyping = isTyping,
+                    hopCount = 1,
+                    ttl = 1,
+                ),
+            )
+        }
     }
 
     fun updateIdentity(displayName: String, publicKeyBase64: String) {
@@ -335,7 +371,7 @@ class WifiDirectRelayEngine(private val context: Context) {
             while (isActive) {
                 val st = _state.value
                 val gate = EnvironmentMonitor.check(appContext)
-                // NEVER call discoverPeers while connecting or connected — doing so interrupts P2P pairing!
+                // Keep Android 13+ passive listen mode active when idle so incoming connect requests show the system popup!
                 if (
                     gate.isReadyForDiscovery &&
                     gate.wifiDirectHardwareSupported &&
@@ -344,6 +380,7 @@ class WifiDirectRelayEngine(private val context: Context) {
                     !st.groupFormed &&
                     !st.isConnected
                 ) {
+                    enableListenModeIfSupported()
                     triggerSingleDiscovery(silent = true)
                 }
                 delay(if (st.discoveredPeers.isEmpty()) 9_000L else 15_000L)
@@ -504,6 +541,23 @@ class WifiDirectRelayEngine(private val context: Context) {
                         "Searching nearby phones… keep OF Chat open on both devices."
                 },
             )
+
+            // Auto-connect if the user tapped Reconnect on a saved chat and we just found the fresh live MAC
+            val autoAddr = cleanMac(pendingAutoConnectAddress)
+            val autoName = pendingAutoConnectName
+            if (!current.isConnected && !current.groupFormed && (autoAddr != null || !autoName.isNullOrBlank())) {
+                val match = mapped.firstOrNull { peer ->
+                    !peer.isConnected && (
+                        (autoAddr != null && peer.deviceAddress.equals(autoAddr, ignoreCase = true)) ||
+                            (!autoName.isNullOrBlank() && peer.deviceName.equals(autoName, ignoreCase = true))
+                        )
+                }
+                if (match != null) {
+                    pendingAutoConnectAddress = null
+                    pendingAutoConnectName = null
+                    connectToPeer(match.deviceAddress, match.deviceName)
+                }
+            }
         }
     }
 
@@ -529,7 +583,30 @@ class WifiDirectRelayEngine(private val context: Context) {
             startConnectingTimeout()
             return
         }
-        connectToPeer(deviceAddress, deviceName)
+
+        // Always prefer a freshly discovered live peer entry over a stale saved MAC
+        val cleanSaved = cleanMac(deviceAddress)
+        val liveMatch = st.discoveredPeers.firstOrNull { peer ->
+            (cleanSaved != null && peer.deviceAddress.equals(cleanSaved, ignoreCase = true)) ||
+                (deviceName.isNotBlank() && peer.deviceName.equals(deviceName, ignoreCase = true))
+        }
+        if (liveMatch != null) {
+            pendingAutoConnectAddress = null
+            pendingAutoConnectName = null
+            connectToPeer(liveMatch.deviceAddress, liveMatch.deviceName)
+            return
+        }
+
+        // Not currently in peer cache — scan fresh & auto-connect the instant it appears!
+        pendingAutoConnectAddress = cleanSaved
+        pendingAutoConnectName = deviceName.ifBlank { null }
+        _state.value = st.copy(
+            isConnecting = true,
+            statusMessage = "Searching for $deviceName to send pairing popup…",
+            lastDisconnectReason = null,
+        )
+        startConnectingTimeout()
+        triggerSingleDiscovery(silent = false)
     }
 
     @SuppressLint("MissingPermission")
@@ -544,23 +621,53 @@ class WifiDirectRelayEngine(private val context: Context) {
         val mgr = manager ?: return
         val ch = channel ?: return
 
-        pendingTargetAddress = deviceAddress
-        pendingTargetName = deviceName
+        val livePeer = _state.value.discoveredPeers.firstOrNull {
+            it.deviceAddress.equals(deviceAddress, ignoreCase = true) ||
+                (deviceName.isNotBlank() && it.deviceName.equals(deviceName, ignoreCase = true))
+        }
+        val resolvedAddress = livePeer?.deviceAddress?.ifBlank { deviceAddress } ?: deviceAddress
+        val resolvedName = livePeer?.deviceName?.ifBlank { deviceName } ?: deviceName
+        val wasStuckInvited = livePeer?.statusLabel == "Invited" || _state.value.isConnecting
+
+        pendingAutoConnectAddress = null
+        pendingAutoConnectName = null
+        pendingTargetAddress = resolvedAddress
+        pendingTargetName = resolvedName
 
         _state.value = _state.value.copy(
             isConnecting = true,
             isDiscovering = false,
             fallbackWarning = null,
             lastDisconnectReason = null,
-            statusMessage = "Connecting to $deviceName…",
+            statusMessage = "Sending pairing popup to $resolvedName…",
         )
         startConnectingTimeout()
 
-        scope.launch {
-            // Stop active discovery BEFORE calling connect() so the Wi-Fi radio doesn't abort negotiation
-            runCatching { mgr.stopPeerDiscovery(ch, null) }
-            delay(250L)
-            attemptOsConnect(mgr, ch, deviceAddress, deviceName, attempt = 1)
+        // If a previous invite was left stuck in INVITED state, cancel it cleanly first.
+        // Otherwise call mgr.connect() DIRECTLY (without stopPeerDiscovery!) so Android keeps the
+        // live peer cache entry and triggers the OS Accept popup on the other phone immediately.
+        if (wasStuckInvited) {
+            runCatching {
+                mgr.cancelConnect(
+                    ch,
+                    object : WifiP2pManager.ActionListener {
+                        override fun onSuccess() {
+                            scope.launch {
+                                delay(220L)
+                                attemptOsConnect(mgr, ch, resolvedAddress, resolvedName, attempt = 1)
+                            }
+                        }
+
+                        override fun onFailure(reason: Int) {
+                            attemptOsConnect(mgr, ch, resolvedAddress, resolvedName, attempt = 1)
+                        }
+                    },
+                )
+            }.onFailure {
+                attemptOsConnect(mgr, ch, resolvedAddress, resolvedName, attempt = 1)
+            }
+        } else {
+            attemptOsConnect(mgr, ch, resolvedAddress, resolvedName, attempt = 1)
         }
     }
 
@@ -584,7 +691,7 @@ class WifiDirectRelayEngine(private val context: Context) {
                 override fun onSuccess() {
                     _state.value = _state.value.copy(
                         isConnecting = true,
-                        statusMessage = "Invitation sent to $deviceName. Waiting for acceptance…",
+                        statusMessage = "Accept the Wi-Fi Direct popup on $deviceName…",
                     )
                     scope.launch {
                         delay(1_200L)
@@ -596,7 +703,7 @@ class WifiDirectRelayEngine(private val context: Context) {
                     if (reason == WifiP2pManager.BUSY && attempt < 3) {
                         scope.launch {
                             runCatching { mgr.stopPeerDiscovery(ch, null) }
-                            delay(650L)
+                            delay(550L)
                             if (_state.value.isConnecting && !_state.value.isConnected) {
                                 attemptOsConnect(mgr, ch, deviceAddress, deviceName, attempt + 1)
                             }
@@ -605,7 +712,7 @@ class WifiDirectRelayEngine(private val context: Context) {
                         connectingTimeoutJob?.cancel()
                         _state.value = _state.value.copy(
                             isConnecting = false,
-                            fallbackWarning = "Connect failed (code $reason). Keep both phones close & try Reconnect.",
+                            fallbackWarning = "Connect failed (code $reason). Keep OF Chat open on both phones & try Reconnect.",
                             statusMessage = "Disconnected — tap Reconnect.",
                             lastDisconnectReason = "Connection request failed ($reason)",
                         )
@@ -744,6 +851,8 @@ class WifiDirectRelayEngine(private val context: Context) {
         heartbeatJob = null
         pendingTargetAddress = null
         pendingTargetName = null
+        pendingAutoConnectAddress = null
+        pendingAutoConnectName = null
         knownRemoteHosts.clear()
         peerIpByNodeId.clear()
         _state.value = _state.value.copy(
@@ -975,6 +1084,11 @@ class WifiDirectRelayEngine(private val context: Context) {
                 if (session.helloSent.compareAndSet(false, true)) {
                     session.writePacket(buildHelloPacket())
                 }
+                return
+            }
+
+            PacketKind.TYPING -> {
+                _incomingTyping.tryEmit(Pair(packet.senderId, packet.isTyping))
                 return
             }
 
