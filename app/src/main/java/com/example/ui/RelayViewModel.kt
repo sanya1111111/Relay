@@ -113,23 +113,68 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
-            repository.removeSelfChat()
+            repository.deduplicateChats()
             val nodeId = profileStore.ensureNodeId()
             val p = profileStore.profileFlow.first()
             p2pEngine.start(
                 nodeId = nodeId,
-                displayName = p.displayName.ifBlank { "Relay Peer" },
+                displayName = p.displayName.ifBlank { "OF Chat User" },
                 publicKeyBase64 = crypto.getLocalPublicKeyBase64(),
-                relayEnabled = p.relayServiceEnabled,
             )
             RelayMeshService.start(getApplication())
             refreshEnvironment()
         }
 
-        // Listen for real incoming call signaling packets!
+        // Listen for real incoming call signaling packets
         viewModelScope.launch {
             p2pEngine.incomingCallSignals.collect { signal ->
                 handleCallSignal(signal)
+            }
+        }
+
+        // Open chat requested by tapping a background message/connection notification
+        viewModelScope.launch {
+            RelayEngineHolder.openChatIdFromNotification.collect { chatId ->
+                if (!chatId.isNullOrBlank()) {
+                    RelayEngineHolder.openChatIdFromNotification.value = null
+                    _currentTab.value = MainTab.CHATS
+                    openChat(chatId)
+                }
+            }
+        }
+
+        // Handle call accepted from background heads-up notification action
+        viewModelScope.launch {
+            RelayEngineHolder.pendingCallAction.collect { action ->
+                if (action != null) {
+                    val (packet, accepted) = action
+                    RelayEngineHolder.pendingCallAction.value = null
+                    if (accepted) {
+                        val chatId = repository.openOrCreatePeerChat(
+                            peerId = packet.senderId,
+                            peerName = packet.senderName.ifBlank { "OF Chat Peer" },
+                            deviceAddress = packet.senderDeviceAddress,
+                            peerPubKey = packet.senderPublicKeyBase64,
+                            preferIncomingDisplayName = true,
+                        )
+                        p2pEngine.setCallActive(true)
+                        _activeCall.value = ActiveCallSession(
+                            callId = packet.callId,
+                            chatId = chatId,
+                            peerId = packet.senderId,
+                            peerName = packet.senderName.ifBlank { "OF Chat Peer" },
+                            isVideo = packet.isVideoCall,
+                            linkType = LinkType.DIRECT,
+                            hopCount = 1,
+                            phase = CallPhase.CONNECTED,
+                            connectedAtMillis = System.currentTimeMillis(),
+                        )
+                        val host = p2pEngine.resolvePeerHost(packet.senderId)
+                        if (!host.isNullOrBlank()) {
+                            mediaEngine.startCallMedia(host, enableVideo = packet.isVideoCall)
+                        }
+                    }
+                }
             }
         }
     }
@@ -137,8 +182,9 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun handleCallSignal(signal: RelayPacket) {
         when (signal.kind) {
             PacketKind.CALL_INVITE -> {
-                if (_activeCall.value != null) {
-                    // Already on a call — auto-reject busy
+                val active = _activeCall.value
+                if (active?.callId == signal.callId) return
+                if (active != null) {
                     val p = profile.value
                     repository.sendCallSignal(
                         kind = PacketKind.CALL_REJECT,
@@ -152,18 +198,17 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val chatId = repository.openOrCreatePeerChat(
                     peerId = signal.senderId,
-                    peerName = signal.senderName.ifBlank { "Peer" },
+                    peerName = signal.senderName.ifBlank { "OF Chat Peer" },
                     deviceAddress = signal.senderDeviceAddress,
-                    hopCount = 1,
-                    linkType = LinkType.DIRECT,
                     peerPubKey = signal.senderPublicKeyBase64,
+                    preferIncomingDisplayName = true,
                 )
                 p2pEngine.setCallActive(true)
                 _activeCall.value = ActiveCallSession(
                     callId = signal.callId,
                     chatId = chatId,
                     peerId = signal.senderId,
-                    peerName = signal.senderName.ifBlank { "Peer" },
+                    peerName = signal.senderName.ifBlank { "OF Chat Peer" },
                     isVideo = signal.isVideoCall,
                     linkType = LinkType.DIRECT,
                     hopCount = 1,
@@ -205,6 +250,9 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun isChatPeerConnected(chat: ChatThreadEntity): Boolean =
+        p2pEngine.isPeerCurrentlyConnected(chat.peerId, chat.deviceAddress)
+
     fun selectTab(tab: MainTab) {
         _currentTab.value = tab
         refreshEnvironment()
@@ -234,7 +282,6 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 nodeId = nodeId,
                 displayName = cleanName,
                 publicKeyBase64 = crypto.getLocalPublicKeyBase64(),
-                relayEnabled = true,
             )
             RelayMeshService.start(getApplication())
             refreshEnvironment()
@@ -260,17 +307,6 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setRelayServiceEnabled(enabled: Boolean) {
-        viewModelScope.launch {
-            profileStore.setRelayEnabled(enabled)
-            p2pEngine.setRelayForwardingEnabled(enabled)
-            _toastMessage.tryEmit(
-                if (enabled) "Relay forwarding enabled."
-                else "Relay forwarding paused.",
-            )
-        }
-    }
-
     fun discoverPeers() {
         refreshEnvironment()
         RelayMeshService.start(getApplication())
@@ -281,6 +317,31 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         refreshEnvironment()
         RelayMeshService.start(getApplication())
         p2pEngine.connectToPeer(peer.deviceAddress, peer.deviceName)
+    }
+
+    fun connectToChatPeer(chat: ChatThreadEntity) {
+        refreshEnvironment()
+        val gate = _environmentGate.value
+        if (!gate.isReadyForDiscovery) {
+            _toastMessage.tryEmit("Turn on ${gate.missingItems.joinToString(", ")} first.")
+            return
+        }
+        RelayMeshService.start(getApplication())
+        val realAddr = chat.deviceAddress.takeIf {
+            it.isNotBlank() && it != RelayRepository.PLACEHOLDER_MAC
+        }
+        val matchingDiscovered = p2pState.value.discoveredPeers.firstOrNull { peer ->
+            (realAddr != null && peer.deviceAddress.equals(realAddr, ignoreCase = true)) ||
+                peer.deviceName.equals(chat.peerName, ignoreCase = true)
+        }
+        val targetAddr = realAddr ?: matchingDiscovered?.deviceAddress
+        if (!targetAddr.isNullOrBlank()) {
+            p2pEngine.connectToPeer(targetAddr, chat.peerName)
+            _toastMessage.tryEmit("Connecting to ${chat.peerName}…")
+        } else {
+            p2pEngine.discoverPeers()
+            _toastMessage.tryEmit("Scanning nearby for ${chat.peerName}…")
+        }
     }
 
     fun addAndConnectPeer(peer: DiscoveredPeer) {
@@ -294,8 +355,6 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 peerId = "p2p_${peer.deviceAddress.replace(":", "")}",
                 peerName = peer.deviceName,
                 deviceAddress = peer.deviceAddress,
-                hopCount = peer.hopCount,
-                linkType = if (peer.hopCount > 1) LinkType.RELAY else LinkType.DIRECT,
             )
             openChat(chatId)
         }
@@ -307,8 +366,6 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 peerId = "p2p_${peer.deviceAddress.replace(":", "")}",
                 peerName = peer.deviceName,
                 deviceAddress = peer.deviceAddress,
-                hopCount = peer.hopCount,
-                linkType = if (peer.hopCount > 1) LinkType.RELAY else LinkType.DIRECT,
             )
             openChat(chatId)
         }
@@ -369,10 +426,10 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 chatId = chatId,
                 text = text,
                 senderId = p.nodeId.ifBlank { "node-local" },
-                senderName = p.displayName.ifBlank { "Relay Peer" },
+                senderName = p.displayName.ifBlank { "OF Chat User" },
             )
             if (!sent) {
-                _toastMessage.tryEmit("Message queued locally — pair & connect peer over Wi-Fi Direct first.")
+                _toastMessage.tryEmit("Not connected — tap Connect above to send.")
             }
         }
     }
@@ -386,16 +443,17 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 _toastMessage.tryEmit("Could not attach image.")
                 return@launch
             }
-            repository.sendMediaMessage(
+            val sent = repository.sendMediaMessage(
                 chatId = chatId,
                 senderId = p.nodeId.ifBlank { "node-local" },
-                senderName = p.displayName.ifBlank { "Relay Peer" },
+                senderName = p.displayName.ifBlank { "OF Chat User" },
                 type = MessageType.IMAGE,
                 label = copied.displayName,
                 uri = copied.internalUri,
                 displayName = copied.displayName,
                 sizeBytes = copied.sizeBytes,
             )
+            if (!sent) _toastMessage.tryEmit("Not connected — tap Connect above to send.")
         }
     }
 
@@ -408,16 +466,17 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 _toastMessage.tryEmit("Could not attach file.")
                 return@launch
             }
-            repository.sendMediaMessage(
+            val sent = repository.sendMediaMessage(
                 chatId = chatId,
                 senderId = p.nodeId.ifBlank { "node-local" },
-                senderName = p.displayName.ifBlank { "Relay Peer" },
+                senderName = p.displayName.ifBlank { "OF Chat User" },
                 type = MessageType.FILE,
                 label = copied.displayName,
                 uri = copied.internalUri,
                 displayName = copied.displayName,
                 sizeBytes = copied.sizeBytes,
             )
+            if (!sent) _toastMessage.tryEmit("Not connected — tap Connect above to send.")
         }
     }
 
@@ -425,10 +484,10 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         val chatId = _openChatId.value ?: return
         val p = profile.value ?: return
         viewModelScope.launch {
-            repository.sendMediaMessage(
+            val sent = repository.sendMediaMessage(
                 chatId = chatId,
                 senderId = p.nodeId.ifBlank { "node-local" },
-                senderName = p.displayName.ifBlank { "Relay Peer" },
+                senderName = p.displayName.ifBlank { "OF Chat User" },
                 type = MessageType.VOICE,
                 label = "Voice note",
                 uri = uri,
@@ -436,14 +495,11 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 sizeBytes = 0L,
                 audioDurationSec = durationSec,
             )
+            if (!sent) _toastMessage.tryEmit("Not connected — tap Connect above to send.")
         }
     }
 
     fun startCall(chat: ChatThreadEntity, isVideo: Boolean) {
-        if (isVideo && chat.hopCount > 1) {
-            _toastMessage.tryEmit("Live video calls are limited to direct 1-hop links.")
-            return
-        }
         val p = profile.value ?: return
         val callId = "call_${UUID.randomUUID().toString().take(10)}"
         p2pEngine.setCallActive(true)
@@ -453,8 +509,8 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
             peerId = chat.peerId,
             peerName = chat.peerName,
             isVideo = isVideo,
-            linkType = chat.linkType,
-            hopCount = chat.hopCount,
+            linkType = LinkType.DIRECT,
+            hopCount = 1,
             phase = CallPhase.OUTGOING_RINGING,
         )
         viewModelScope.launch {
@@ -462,7 +518,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 kind = PacketKind.CALL_INVITE,
                 callId = callId,
                 senderId = p.nodeId,
-                senderName = p.displayName.ifBlank { "Relay Peer" },
+                senderName = p.displayName.ifBlank { "OF Chat User" },
                 recipientPeerId = chat.peerId,
                 isVideo = isVideo,
             )
@@ -471,7 +527,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 if (cur?.callId == callId) {
                     cleanupCallAndLog(cur, overrideLabel = "Call failed — peer offline")
                 }
-                _toastMessage.tryEmit("Peer is not connected over Wi-Fi Direct right now.")
+                _toastMessage.tryEmit("Peer is not connected right now. Tap Connect first.")
             }
         }
     }
@@ -489,7 +545,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 kind = PacketKind.CALL_ACCEPT,
                 callId = call.callId,
                 senderId = p.nodeId,
-                senderName = p.displayName.ifBlank { "Relay Peer" },
+                senderName = p.displayName.ifBlank { "OF Chat User" },
                 recipientPeerId = call.peerId,
                 isVideo = call.isVideo,
             )
@@ -508,7 +564,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 kind = PacketKind.CALL_REJECT,
                 callId = call.callId,
                 senderId = p.nodeId,
-                senderName = p.displayName.ifBlank { "Relay Peer" },
+                senderName = p.displayName.ifBlank { "OF Chat User" },
                 recipientPeerId = call.peerId,
                 isVideo = call.isVideo,
             )
@@ -524,7 +580,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 kind = PacketKind.CALL_END,
                 callId = call.callId,
                 senderId = p.nodeId,
-                senderName = p.displayName.ifBlank { "Relay Peer" },
+                senderName = p.displayName.ifBlank { "OF Chat User" },
                 recipientPeerId = call.peerId,
                 isVideo = call.isVideo,
             )
@@ -589,7 +645,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
-        // Keep P2P engine alive in background via RelayMeshService!
+        // Keep P2P engine alive in background via RelayMeshService
         super.onCleared()
     }
 }

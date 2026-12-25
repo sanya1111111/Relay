@@ -23,31 +23,42 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
- * Foreground service that keeps Wi-Fi Direct connections and the TCP relay socket alive
+ * Foreground service that keeps Wi-Fi Direct connections and the direct P2P socket alive
  * when the user minimizes or exits the app UI while Wi-Fi remains enabled.
  *
- * Disconnects cleanly ONLY when:
- *  - The user removes/swipes the app from Recents ([onTaskRemoved]),
- *  - The user taps "Disconnect" in the app or notification, or
- *  - The devices move out of Wi-Fi Direct range / Wi-Fi turns off.
+ * Also posts high-priority heads-up popup notifications for incoming calls (with Accept/Decline),
+ * messages, and new connections while the app is in the background.
  */
 class RelayMeshService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var wifiLock: WifiManager.WifiLock? = null
     private var listenersStarted = false
+    private var lastNotifiedConnectedNodeId: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        createNotificationChannel()
+        createNotificationChannels()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_DISCONNECT_AND_STOP) {
-            disconnectAndShutdown()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_DISCONNECT_AND_STOP -> {
+                disconnectAndShutdown()
+                return START_NOT_STICKY
+            }
+
+            ACTION_ACCEPT_CALL -> {
+                handleNotificationCallAction(intent, accepted = true)
+                return START_STICKY
+            }
+
+            ACTION_DECLINE_CALL -> {
+                handleNotificationCallAction(intent, accepted = false)
+                return START_STICKY
+            }
         }
 
         val initialState = RelayEngineHolder.getEngine(applicationContext).state.value
@@ -62,6 +73,73 @@ class RelayMeshService : Service() {
         return START_STICKY
     }
 
+    private fun handleNotificationCallAction(intent: Intent, accepted: Boolean) {
+        cancelCallNotification()
+        val callId = intent.getStringExtra(EXTRA_CALL_ID).orEmpty()
+        val senderId = intent.getStringExtra(EXTRA_SENDER_ID).orEmpty()
+        val senderName = intent.getStringExtra(EXTRA_SENDER_NAME).orEmpty().ifBlank { "OF Chat Peer" }
+        val senderKey = intent.getStringExtra(EXTRA_SENDER_KEY).orEmpty()
+        val senderAddr = intent.getStringExtra(EXTRA_SENDER_ADDR).orEmpty()
+        val isVideo = intent.getBooleanExtra(EXTRA_IS_VIDEO, false)
+
+        val repository = RelayEngineHolder.getRepository(applicationContext)
+        val profileStore = RelayEngineHolder.getProfileStore(applicationContext)
+
+        val packet = RelayPacket(
+            packetId = "sig_notif_$callId",
+            kind = PacketKind.CALL_INVITE,
+            senderId = senderId,
+            senderName = senderName,
+            senderPublicKeyBase64 = senderKey,
+            senderDeviceAddress = senderAddr,
+            recipientId = "DIRECT",
+            callId = callId,
+            isVideoCall = isVideo,
+            hopCount = 1,
+            ttl = 1,
+        )
+
+        serviceScope.launch {
+            val profile = profileStore.profileFlow.first()
+            val localId = profile.nodeId.ifBlank { profileStore.ensureNodeId() }
+            val localName = profile.displayName.ifBlank { "OF Chat User" }
+
+            if (accepted) {
+                repository.sendCallSignal(
+                    kind = PacketKind.CALL_ACCEPT,
+                    callId = callId,
+                    senderId = localId,
+                    senderName = localName,
+                    recipientPeerId = senderId,
+                    isVideo = isVideo,
+                )
+                RelayEngineHolder.pendingCallAction.value = Pair(packet, true)
+                val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                runCatching { startActivity(openIntent) }
+            } else {
+                repository.sendCallSignal(
+                    kind = PacketKind.CALL_REJECT,
+                    callId = callId,
+                    senderId = localId,
+                    senderName = localName,
+                    recipientPeerId = senderId,
+                    isVideo = isVideo,
+                )
+                val chatId = repository.openOrCreatePeerChat(
+                    peerId = senderId,
+                    peerName = senderName,
+                    deviceAddress = senderAddr,
+                    peerPubKey = senderKey,
+                    preferIncomingDisplayName = true,
+                )
+                repository.logCallEvent(chatId, localId, isVideo, 0, "Declined call")
+                RelayEngineHolder.pendingCallAction.value = null
+            }
+        }
+    }
+
     private fun startEngineAndObservers() {
         val engine = RelayEngineHolder.getEngine(applicationContext)
         val repository = RelayEngineHolder.getRepository(applicationContext)
@@ -69,25 +147,50 @@ class RelayMeshService : Service() {
         val crypto = RelayEngineHolder.getCrypto(applicationContext)
 
         serviceScope.launch {
+            repository.deduplicateChats()
             val nodeId = profileStore.ensureNodeId()
             val profile = profileStore.profileFlow.first()
             engine.start(
                 nodeId = nodeId,
-                displayName = profile.displayName.ifBlank { "Relay Peer" },
+                displayName = profile.displayName.ifBlank { "OF Chat User" },
                 publicKeyBase64 = crypto.getLocalPublicKeyBase64(),
-                relayEnabled = profile.relayServiceEnabled,
             )
         }
 
         serviceScope.launch {
             engine.incomingPackets.collect { packet ->
-                repository.handleIncomingPacket(packet)
+                val info = repository.handleIncomingPacket(packet)
+                if (!RelayEngineHolder.isAppInForeground) {
+                    showIncomingMessageNotification(info.chatId, info.senderName, info.previewText)
+                }
             }
         }
 
         serviceScope.launch {
             engine.peerHandshakes.collect { handshake ->
-                repository.handlePeerHandshake(handshake)
+                val chatId = repository.handlePeerHandshake(handshake)
+                if (!RelayEngineHolder.isAppInForeground && handshake.nodeId != lastNotifiedConnectedNodeId) {
+                    lastNotifiedConnectedNodeId = handshake.nodeId
+                    showConnectedNotification(chatId, handshake.displayName.ifBlank { "OF Chat Peer" })
+                } else if (handshake.nodeId != lastNotifiedConnectedNodeId) {
+                    lastNotifiedConnectedNodeId = handshake.nodeId
+                }
+            }
+        }
+
+        serviceScope.launch {
+            engine.incomingCallSignals.collect { signal ->
+                when (signal.kind) {
+                    PacketKind.CALL_INVITE -> {
+                        if (!RelayEngineHolder.isAppInForeground) {
+                            showIncomingCallNotification(signal)
+                        }
+                    }
+
+                    PacketKind.CALL_END, PacketKind.CALL_REJECT -> {
+                        cancelCallNotification()
+                    }
+                }
             }
         }
 
@@ -99,6 +202,9 @@ class RelayMeshService : Service() {
 
         serviceScope.launch {
             engine.state.collect { state ->
+                if (!state.isConnected) {
+                    lastNotifiedConnectedNodeId = null
+                }
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 nm?.notify(NOTIFICATION_ID, buildNotification(state))
             }
@@ -106,7 +212,6 @@ class RelayMeshService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // User explicitly swiped the app away from Recents — disconnect & stop now.
         disconnectAndShutdown()
         super.onTaskRemoved(rootIntent)
     }
@@ -118,6 +223,7 @@ class RelayMeshService : Service() {
     }
 
     private fun disconnectAndShutdown() {
+        cancelCallNotification()
         val engine = RelayEngineHolder.getEngine(applicationContext)
         engine.disconnectAndStop()
         releaseWifiLock()
@@ -162,11 +268,11 @@ class RelayMeshService : Service() {
         }
         val body = when {
             state.isConnected ->
-                "${state.connectedPeerSummary ?: "Direct P2P link active"} • Swipe app from Recents to disconnect"
+                "${state.connectedPeerName ?: state.connectedPeerSummary ?: "Direct P2P link active"} • Swipe app from Recents to disconnect"
             state.socketServerActive ->
-                "Relay socket active in background • Keeps Wi-Fi Direct ready"
+                "Direct Wi-Fi P2P listener active in background"
             else ->
-                "Tap to return to Relay"
+                "Tap to return to OF Chat"
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -182,9 +288,130 @@ class RelayMeshService : Service() {
             .build()
     }
 
-    private fun createNotificationChannel() {
+    private fun showIncomingMessageNotification(chatId: String, senderName: String, preview: String) {
+        val openChatIntent = PendingIntent.getActivity(
+            this,
+            (chatId.hashCode() and 0x7FFF) + 100,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_OPEN_CHAT_ID, chatId)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val notif = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(senderName)
+            .setContentText(preview)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(preview))
+            .setAutoCancel(true)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setContentIntent(openChatIntent)
+            .build()
+
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.notify(MESSAGE_NOTIFICATION_BASE + (chatId.hashCode() and 0x0FFF), notif)
+    }
+
+    private fun showConnectedNotification(chatId: String, peerName: String) {
+        val openChatIntent = PendingIntent.getActivity(
+            this,
+            (chatId.hashCode() and 0x7FFF) + 200,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_OPEN_CHAT_ID, chatId)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val notif = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("Connected • $peerName")
+            .setContentText("Tap to open encrypted OF Chat")
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setContentIntent(openChatIntent)
+            .build()
+
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.notify(CONNECTED_NOTIFICATION_ID, notif)
+    }
+
+    private fun showIncomingCallNotification(signal: RelayPacket) {
+        val callLabel = if (signal.isVideoCall) "Incoming video call" else "Incoming audio call"
+        val peerName = signal.senderName.ifBlank { "OF Chat Peer" }
+
+        val fullIntent = PendingIntent.getActivity(
+            this,
+            301,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val acceptIntent = PendingIntent.getService(
+            this,
+            302,
+            Intent(this, RelayMeshService::class.java).apply {
+                action = ACTION_ACCEPT_CALL
+                putExtra(EXTRA_CALL_ID, signal.callId)
+                putExtra(EXTRA_SENDER_ID, signal.senderId)
+                putExtra(EXTRA_SENDER_NAME, peerName)
+                putExtra(EXTRA_SENDER_KEY, signal.senderPublicKeyBase64)
+                putExtra(EXTRA_SENDER_ADDR, signal.senderDeviceAddress)
+                putExtra(EXTRA_IS_VIDEO, signal.isVideoCall)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val declineIntent = PendingIntent.getService(
+            this,
+            303,
+            Intent(this, RelayMeshService::class.java).apply {
+                action = ACTION_DECLINE_CALL
+                putExtra(EXTRA_CALL_ID, signal.callId)
+                putExtra(EXTRA_SENDER_ID, signal.senderId)
+                putExtra(EXTRA_SENDER_NAME, peerName)
+                putExtra(EXTRA_SENDER_KEY, signal.senderPublicKeyBase64)
+                putExtra(EXTRA_SENDER_ADDR, signal.senderDeviceAddress)
+                putExtra(EXTRA_IS_VIDEO, signal.isVideoCall)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val notif = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(peerName)
+            .setContentText(callLabel)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setOngoing(true)
+            .setAutoCancel(false)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setContentIntent(fullIntent)
+            .setFullScreenIntent(fullIntent, true)
+            .addAction(0, getString(R.string.notif_action_decline), declineIntent)
+            .addAction(0, getString(R.string.notif_action_accept), acceptIntent)
+            .build()
+
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.notify(CALL_NOTIFICATION_ID, notif)
+    }
+
+    private fun cancelCallNotification() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.cancel(CALL_NOTIFICATION_ID)
+    }
+
+    private fun createNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+
+            val keepAliveChannel = NotificationChannel(
                 CHANNEL_ID,
                 getString(R.string.notif_channel_name),
                 NotificationManager.IMPORTANCE_LOW,
@@ -192,8 +419,19 @@ class RelayMeshService : Service() {
                 description = getString(R.string.notif_channel_desc)
                 setShowBadge(false)
             }
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            nm?.createNotificationChannel(channel)
+
+            val alertsChannel = NotificationChannel(
+                CHANNEL_ALERTS,
+                getString(R.string.notif_alerts_channel_name),
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                description = getString(R.string.notif_alerts_channel_desc)
+                enableVibration(true)
+                lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+            }
+
+            nm.createNotificationChannel(keepAliveChannel)
+            nm.createNotificationChannel(alertsChannel)
         }
     }
 
@@ -207,7 +445,7 @@ class RelayMeshService : Service() {
             WifiManager.WIFI_MODE_FULL_HIGH_PERF
         }
         wifiLock = runCatching {
-            wm.createWifiLock(lockMode, "RelayMesh:KeepAliveLock").apply {
+            wm.createWifiLock(lockMode, "OFChat:KeepAliveLock").apply {
                 setReferenceCounted(false)
                 acquire()
             }
@@ -223,9 +461,24 @@ class RelayMeshService : Service() {
 
     companion object {
         const val CHANNEL_ID = "relay_mesh_keepalive"
+        const val CHANNEL_ALERTS = "ofchat_alerts"
         const val NOTIFICATION_ID = 4789
+        const val CALL_NOTIFICATION_ID = 4790
+        const val CONNECTED_NOTIFICATION_ID = 4791
+        const val MESSAGE_NOTIFICATION_BASE = 5000
+
         const val ACTION_START = "com.example.p2p.action.START_RELAY"
         const val ACTION_DISCONNECT_AND_STOP = "com.example.p2p.action.DISCONNECT_STOP"
+        const val ACTION_ACCEPT_CALL = "com.example.p2p.action.ACCEPT_CALL"
+        const val ACTION_DECLINE_CALL = "com.example.p2p.action.DECLINE_CALL"
+
+        const val EXTRA_OPEN_CHAT_ID = "extra_open_chat_id"
+        const val EXTRA_CALL_ID = "extra_call_id"
+        const val EXTRA_SENDER_ID = "extra_sender_id"
+        const val EXTRA_SENDER_NAME = "extra_sender_name"
+        const val EXTRA_SENDER_KEY = "extra_sender_key"
+        const val EXTRA_SENDER_ADDR = "extra_sender_addr"
+        const val EXTRA_IS_VIDEO = "extra_is_video"
 
         fun start(context: Context) {
             val intent = Intent(context, RelayMeshService::class.java).apply {

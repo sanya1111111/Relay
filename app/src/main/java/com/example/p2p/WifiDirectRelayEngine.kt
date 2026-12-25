@@ -5,7 +5,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.net.NetworkInfo
 import android.net.wifi.WpsInfo
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
@@ -45,8 +44,6 @@ data class DiscoveredPeer(
     val deviceName: String,
     val statusLabel: String,
     val isConnected: Boolean,
-    val hopCount: Int = 1,
-    val linkMode: String = "Direct Wi-Fi P2P",
 )
 
 @Immutable
@@ -69,21 +66,16 @@ data class P2pEngineState(
     val connectedPeerSummary: String? = null,
     val connectedPeerNodeId: String? = null,
     val connectedPeerName: String? = null,
+    val connectedDeviceAddress: String? = null,
     val statusMessage: String = "Tap the radar button to scan nearby phones.",
     val fallbackWarning: String? = null,
     val discoveredPeers: List<DiscoveredPeer> = emptyList(),
-    val relayedPacketCount: Int = 0,
     val socketServerActive: Boolean = false,
 )
 
 /**
- * Native Android Wi-Fi Direct + low-latency TCP Relay & Signaling engine.
- * Fixes peer-to-peer delivery in BOTH directions (Group Owner <-> Group Client):
- *  - Filters out local machine IPs so GO never routes packets to itself.
- *  - Performs automatic HELLO handshake when Wi-Fi Direct group forms to exchange
- *    real nodeId, displayName, P-256 public key, and socket IP.
- *  - Sends delivery ACKs and real CALL_INVITE / ACCEPT / REJECT / END signaling.
- *  - Runs continuous background peer discovery while idle until stopped/removed.
+ * Direct 1-to-1 Wi-Fi Direct P2P engine for OF Chat.
+ * Multi-hop relay has been removed for clean, fast, reliable direct connections with E2EE.
  */
 class WifiDirectRelayEngine(private val context: Context) {
 
@@ -121,13 +113,12 @@ class WifiDirectRelayEngine(private val context: Context) {
 
     private var serverSocket: ServerSocket? = null
     private var receiverRegistered = false
-    private var relayForwardingEnabled: Boolean = true
     private var scanLoopJob: Job? = null
     private var handshakeJob: Job? = null
     private var callActive: Boolean = false
 
     private var localNodeId: String = ""
-    private var localDisplayName: String = "Relay Peer"
+    private var localDisplayName: String = "OF Chat User"
     private var localPublicKeyBase64: String = ""
     private var localDeviceAddress: String = ""
 
@@ -149,11 +140,7 @@ class WifiDirectRelayEngine(private val context: Context) {
                     ) == WifiP2pManager.WIFI_P2P_STATE_ENABLED
                     _state.value = _state.value.copy(
                         isP2pEnabled = enabled,
-                        statusMessage = if (enabled) {
-                            "Wi-Fi Direct radio active."
-                        } else {
-                            "Wi-Fi Direct is currently off."
-                        },
+                        statusMessage = if (enabled) "Wi-Fi Direct ready." else "Wi-Fi Direct is off.",
                     )
                 }
 
@@ -162,26 +149,8 @@ class WifiDirectRelayEngine(private val context: Context) {
                 }
 
                 WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
-                    val networkInfo: NetworkInfo? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        intent.getParcelableExtra(WifiP2pManager.EXTRA_NETWORK_INFO, NetworkInfo::class.java)
-                    } else {
-                        intent.getParcelableExtra(WifiP2pManager.EXTRA_NETWORK_INFO)
-                    }
-                    if (networkInfo?.isConnected == true) {
-                        requestConnectionInfo()
-                    } else {
-                        handshakeJob?.cancel()
-                        knownRemoteHosts.clear()
-                        _state.value = _state.value.copy(
-                            isConnected = false,
-                            isGroupOwner = false,
-                            groupOwnerAddress = null,
-                            connectedPeerSummary = null,
-                            connectedPeerNodeId = null,
-                            connectedPeerName = null,
-                            statusMessage = "Disconnected from P2P group. Scanning again…",
-                        )
-                    }
+                    // Always query requestConnectionInfo() directly instead of trusting deprecated EXTRA_NETWORK_INFO
+                    requestConnectionInfo()
                 }
 
                 WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION -> {
@@ -202,7 +171,6 @@ class WifiDirectRelayEngine(private val context: Context) {
         nodeId: String,
         displayName: String,
         publicKeyBase64: String,
-        relayEnabled: Boolean,
     ) {
         if (!scope.isActive) {
             scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -210,13 +178,12 @@ class WifiDirectRelayEngine(private val context: Context) {
         localNodeId = nodeId
         if (displayName.isNotBlank()) localDisplayName = displayName.trim()
         if (publicKeyBase64.isNotBlank()) localPublicKeyBase64 = publicKeyBase64
-        relayForwardingEnabled = relayEnabled
 
         val mgr = manager
         if (mgr == null) {
             _state.value = _state.value.copy(
-                fallbackWarning = "This device does not expose Android Wi-Fi Direct services.",
-                statusMessage = "Wi-Fi Direct unavailable on this hardware.",
+                fallbackWarning = "This device does not support Android Wi-Fi Direct.",
+                statusMessage = "Wi-Fi Direct unavailable.",
             )
             return
         }
@@ -241,8 +208,6 @@ class WifiDirectRelayEngine(private val context: Context) {
 
         startSocketServer()
         startContinuousScanning()
-
-        // If already inside a group after Activity recreation, re-sync connection info
         requestConnectionInfo()
     }
 
@@ -252,10 +217,6 @@ class WifiDirectRelayEngine(private val context: Context) {
         if (_state.value.isConnected) {
             scope.launch { broadcastHello() }
         }
-    }
-
-    fun setRelayForwardingEnabled(enabled: Boolean) {
-        relayForwardingEnabled = enabled
     }
 
     fun setCallActive(active: Boolean) {
@@ -273,6 +234,21 @@ class WifiDirectRelayEngine(private val context: Context) {
         return if (!owner.isNullOrBlank() && owner !in selfIps) owner else null
     }
 
+    fun isPeerCurrentlyConnected(peerId: String, deviceAddress: String): Boolean {
+        val st = _state.value
+        if (!st.isConnected) return false
+        if (peerId.isNotBlank() && peerIpByNodeId.containsKey(peerId)) return true
+        if (peerId.isNotBlank() && st.connectedPeerNodeId != null && st.connectedPeerNodeId == peerId) return true
+        val realAddr = deviceAddress.takeIf { it.isNotBlank() && it != "02:00:00:00:00:00" }
+        val connectedRealAddr = st.connectedDeviceAddress?.takeIf { it.isNotBlank() && it != "02:00:00:00:00:00" }
+        if (realAddr != null && connectedRealAddr != null && realAddr.equals(connectedRealAddr, ignoreCase = true)) {
+            return true
+        }
+        // Only treat a single active direct socket as connected for this peer if handshake hasn't completed yet
+        return st.connectedPeerNodeId == null && peerId.startsWith("p2p_") &&
+            realAddr != null && connectedRealAddr == null
+    }
+
     fun startContinuousScanning() {
         if (scanLoopJob?.isActive == true) return
         _state.value = _state.value.copy(continuousScanActive = true)
@@ -282,7 +258,7 @@ class WifiDirectRelayEngine(private val context: Context) {
                 if (gate.isReadyForDiscovery && gate.wifiDirectHardwareSupported && !callActive) {
                     triggerSingleDiscovery(silent = true)
                 }
-                delay(if (_state.value.discoveredPeers.isEmpty()) 8_000L else 15_000L)
+                delay(if (_state.value.discoveredPeers.isEmpty()) 8_000L else 14_000L)
             }
         }
     }
@@ -325,7 +301,8 @@ class WifiDirectRelayEngine(private val context: Context) {
             connectedPeerSummary = null,
             connectedPeerNodeId = null,
             connectedPeerName = null,
-            statusMessage = "Disconnected — app closed from background.",
+            connectedDeviceAddress = null,
+            statusMessage = "Disconnected.",
         )
         stop()
     }
@@ -351,8 +328,8 @@ class WifiDirectRelayEngine(private val context: Context) {
             if (!silent) {
                 _state.value = _state.value.copy(
                     isDiscovering = false,
-                    fallbackWarning = "Wi-Fi Direct discovery is unavailable on this device/emulator.",
-                    statusMessage = "Hardware fallback active — no Wi-Fi P2P adapter.",
+                    fallbackWarning = "Wi-Fi Direct is unavailable on this device/emulator.",
+                    statusMessage = "Hardware fallback active.",
                 )
             }
             return
@@ -379,7 +356,7 @@ class WifiDirectRelayEngine(private val context: Context) {
                     if (!silent) {
                         val reason = when (reasonCode) {
                             WifiP2pManager.P2P_UNSUPPORTED -> "Wi-Fi Direct unsupported on this hardware."
-                            WifiP2pManager.BUSY -> "Radio busy — retrying automatically in background…"
+                            WifiP2pManager.BUSY -> "Radio busy — retrying automatically…"
                             else -> "Discovery failed (code $reasonCode). Ensure Wi-Fi and Location are ON."
                         }
                         _state.value = _state.value.copy(
@@ -404,25 +381,24 @@ class WifiDirectRelayEngine(private val context: Context) {
             val mapped = peerList.deviceList.map { device ->
                 DiscoveredPeer(
                     deviceAddress = device.deviceAddress ?: "",
-                    deviceName = device.deviceName.orEmpty().ifBlank { "Nearby Android Phone" },
+                    deviceName = device.deviceName.orEmpty().ifBlank { "Nearby Phone" },
                     statusLabel = statusToText(device.status),
                     isConnected = device.status == WifiP2pDevice.CONNECTED,
-                    hopCount = 1,
-                    linkMode = "Direct Wi-Fi P2P",
                 )
             }
-            val foundAny = mapped.isNotEmpty()
+            val unconnected = mapped.filter { !it.isConnected }
+            val connectedDev = mapped.firstOrNull { it.isConnected }
             _state.value = _state.value.copy(
                 discoveredPeers = mapped,
-                // Keep spinner active until at least one peer signal is found!
-                isDiscovering = if (foundAny) false else _state.value.continuousScanActive && gate.isReadyForDiscovery,
+                connectedDeviceAddress = connectedDev?.deviceAddress ?: _state.value.connectedDeviceAddress,
+                isDiscovering = if (unconnected.isNotEmpty() || connectedDev != null) false else _state.value.continuousScanActive && gate.isReadyForDiscovery,
                 statusMessage = when {
                     _state.value.isConnected && !_state.value.connectedPeerName.isNullOrBlank() ->
                         "Connected to ${_state.value.connectedPeerName}"
-                    foundAny ->
-                        "Found ${mapped.size} nearby signal${if (mapped.size == 1) "" else "s"} — tap to connect."
+                    unconnected.isNotEmpty() ->
+                        "Found ${unconnected.size} available phone${if (unconnected.size == 1) "" else "s"} — tap to connect."
                     else ->
-                        "Searching nearby signals… keep Relay open on both phones."
+                        "Searching nearby phones… keep OF Chat open on both devices."
                 },
             )
         }
@@ -446,7 +422,7 @@ class WifiDirectRelayEngine(private val context: Context) {
         }
 
         _state.value = _state.value.copy(
-            statusMessage = "Inviting $deviceName… Approve the system pairing prompt on the other phone.",
+            statusMessage = "Sending connection request to $deviceName…",
         )
 
         mgr.connect(
@@ -455,13 +431,13 @@ class WifiDirectRelayEngine(private val context: Context) {
             object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
                     _state.value = _state.value.copy(
-                        statusMessage = "Invitation sent to $deviceName. Waiting for pairing…",
+                        statusMessage = "Request sent to $deviceName. Waiting for acceptance…",
                     )
                 }
 
                 override fun onFailure(reason: Int) {
                     _state.value = _state.value.copy(
-                        fallbackWarning = "Pairing invite failed (code $reason). Tap again or ensure both phones are nearby.",
+                        fallbackWarning = "Connection failed (code $reason). Ensure both phones are nearby.",
                         statusMessage = "Connect failed (code $reason).",
                     )
                 }
@@ -486,20 +462,19 @@ class WifiDirectRelayEngine(private val context: Context) {
                         connectedPeerSummary = null,
                         connectedPeerNodeId = null,
                         connectedPeerName = null,
-                        statusMessage = "Left Wi-Fi Direct group.",
+                        connectedDeviceAddress = null,
+                        statusMessage = "Disconnected.",
                     )
                 }
 
                 override fun onFailure(reason: Int) {
-                    _state.value = _state.value.copy(
-                        statusMessage = "Disconnect failed (code $reason).",
-                    )
+                    _state.value = _state.value.copy(statusMessage = "Disconnect failed (code $reason).")
                 }
             },
         )
     }
 
-    private fun requestConnectionInfo() {
+    fun requestConnectionInfo() {
         val mgr = manager ?: return
         val ch = channel ?: return
         mgr.requestConnectionInfo(ch) { info: WifiP2pInfo? ->
@@ -514,15 +489,25 @@ class WifiDirectRelayEngine(private val context: Context) {
                     isDiscovering = false,
                     isGroupOwner = info.isGroupOwner,
                     groupOwnerAddress = ownerIp,
-                    connectedPeerSummary = if (info.isGroupOwner) {
-                        "Group Owner • waiting for peer handshake"
-                    } else {
-                        "Connected to Group Owner ($ownerIp)"
-                    },
-                    statusMessage = "Direct link formed — exchanging identity keys…",
+                    connectedPeerSummary = _state.value.connectedPeerName ?: "Direct Wi-Fi P2P active",
+                    statusMessage = "Direct link active — syncing profile…",
                 )
                 startSocketServer()
                 scheduleHandshake(isGroupOwner = info.isGroupOwner, ownerIp = ownerIp)
+            } else if (_state.value.isConnected) {
+                handshakeJob?.cancel()
+                knownRemoteHosts.clear()
+                peerIpByNodeId.clear()
+                _state.value = _state.value.copy(
+                    isConnected = false,
+                    isGroupOwner = false,
+                    groupOwnerAddress = null,
+                    connectedPeerSummary = null,
+                    connectedPeerNodeId = null,
+                    connectedPeerName = null,
+                    connectedDeviceAddress = null,
+                    statusMessage = "Disconnected. Scanning again…",
+                )
             }
         }
     }
@@ -530,20 +515,14 @@ class WifiDirectRelayEngine(private val context: Context) {
     private fun scheduleHandshake(isGroupOwner: Boolean, ownerIp: String) {
         handshakeJob?.cancel()
         handshakeJob = scope.launch {
-            // Group Client initiates TCP HELLO to Group Owner so GO immediately learns GC's real IP.
-            repeat(8) { attempt ->
-                if (!isActive || !_state.value.isConnected) return@launch
-                if (!isGroupOwner) {
+            while (isActive && _state.value.isConnected) {
+                val selfIps = getLocalIpAddresses()
+                if (!isGroupOwner && ownerIp !in selfIps) {
                     sendRawToHost(ownerIp, buildHelloPacket())
                 } else {
                     broadcastHello()
                 }
-                if (_state.value.connectedPeerNodeId != null && attempt >= 1) {
-                    // Handshake completed! Keepalive every 10s so IP stays fresh.
-                    delay(10_000L)
-                } else {
-                    delay(900L)
-                }
+                delay(if (_state.value.connectedPeerNodeId == null) 1_100L else 10_000L)
             }
         }
     }
@@ -555,7 +534,7 @@ class WifiDirectRelayEngine(private val context: Context) {
         senderName = localDisplayName,
         senderPublicKeyBase64 = localPublicKeyBase64,
         senderDeviceAddress = localDeviceAddress,
-        recipientId = "BROADCAST",
+        recipientId = "DIRECT",
         hopCount = 1,
         ttl = 1,
         visitedNodes = listOf(localNodeId),
@@ -564,8 +543,9 @@ class WifiDirectRelayEngine(private val context: Context) {
     private fun broadcastHello() {
         val hello = buildHelloPacket()
         val selfIps = getLocalIpAddresses()
-        val targets = knownRemoteHosts.filter { it !in selfIps }
-        targets.forEach { host -> sendRawToHost(host, hello) }
+        knownRemoteHosts.filter { it !in selfIps }.forEach { host ->
+            sendRawToHost(host, hello)
+        }
     }
 
     private fun startSocketServer() {
@@ -598,16 +578,17 @@ class WifiDirectRelayEngine(private val context: Context) {
             socket.use { s ->
                 runCatching {
                     s.tcpNoDelay = true
+                    s.soTimeout = 4_000
                     val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
                     val line = reader.readLine() ?: return@use
                     val packet = RelayPacket.fromJsonLine(line) ?: return@use
 
-                    // Always remember sender's real IP if valid non-self IP
+                    if (packet.senderId == localNodeId) return@use
+
                     val selfIps = getLocalIpAddresses()
                     val validRemote = !remoteHost.isNullOrBlank() &&
                         remoteHost !in selfIps &&
-                        remoteHost != "127.0.0.1" &&
-                        packet.senderId != localNodeId
+                        remoteHost != "127.0.0.1"
 
                     if (validRemote) {
                         knownRemoteHosts.add(remoteHost!!)
@@ -616,9 +597,6 @@ class WifiDirectRelayEngine(private val context: Context) {
                         }
                     }
 
-                    // Drop echoes of our own packets
-                    if (packet.senderId == localNodeId) return@use
-
                     when (packet.kind) {
                         PacketKind.HELLO -> {
                             if (validRemote) {
@@ -626,8 +604,9 @@ class WifiDirectRelayEngine(private val context: Context) {
                                     isConnected = true,
                                     connectedPeerNodeId = packet.senderId,
                                     connectedPeerName = packet.senderName,
-                                    connectedPeerSummary = "${packet.senderName} • Direct Wi-Fi P2P",
-                                    statusMessage = "Connected to ${packet.senderName} — E2EE ready.",
+                                    connectedDeviceAddress = packet.senderDeviceAddress.ifBlank { _state.value.connectedDeviceAddress },
+                                    connectedPeerSummary = packet.senderName,
+                                    statusMessage = "Connected to ${packet.senderName}",
                                 )
                                 _peerHandshakes.tryEmit(
                                     PeerHandshake(
@@ -638,9 +617,8 @@ class WifiDirectRelayEngine(private val context: Context) {
                                         remoteIp = remoteHost!!,
                                     ),
                                 )
-                                // Deduplicate HELLO replies using seenPackets
-                                val replyNeeded = synchronized(seenPackets) { seenPackets.add(packet.packetId) }
-                                if (replyNeeded) {
+                                val shouldReply = synchronized(seenPackets) { seenPackets.add(packet.packetId) }
+                                if (shouldReply) {
                                     sendRawToHost(remoteHost, buildHelloPacket())
                                 }
                             }
@@ -663,43 +641,22 @@ class WifiDirectRelayEngine(private val context: Context) {
                         }
                     }
 
-                    // CHAT packet deduplication
+                    // Direct CHAT packet (no multi-hop relay forwarding)
                     synchronized(seenPackets) {
                         if (!seenPackets.add(packet.packetId)) return@use
                     }
 
-                    val addressedToMe = packet.recipientId == localNodeId ||
-                        packet.recipientId == "BROADCAST" ||
-                        packet.recipientId == "DIRECT" ||
-                        packet.recipientId.isBlank()
-
-                    if (addressedToMe) {
-                        _incomingPackets.tryEmit(packet)
-                        // Send instant delivery ACK back to sender!
-                        if (validRemote) {
-                            val ack = RelayPacket(
-                                packetId = packet.packetId,
-                                kind = PacketKind.ACK,
-                                senderId = localNodeId,
-                                senderName = localDisplayName,
-                                senderPublicKeyBase64 = localPublicKeyBase64,
-                                recipientId = packet.senderId,
-                            )
-                            sendRawToHost(remoteHost!!, ack)
-                        }
-                    } else if (relayForwardingEnabled && packet.ttl > 1 && localNodeId !in packet.visitedNodes) {
-                        val forwarded = packet.copy(
-                            hopCount = packet.hopCount + 1,
-                            ttl = packet.ttl - 1,
-                            visitedNodes = packet.visitedNodes + localNodeId,
+                    _incomingPackets.tryEmit(packet)
+                    if (validRemote) {
+                        val ack = RelayPacket(
+                            packetId = packet.packetId,
+                            kind = PacketKind.ACK,
+                            senderId = localNodeId,
+                            senderName = localDisplayName,
+                            senderPublicKeyBase64 = localPublicKeyBase64,
+                            recipientId = packet.senderId,
                         )
-                        val targets = knownRemoteHosts.filter { it != remoteHost && it !in selfIps }
-                        targets.forEach { host -> sendRawToHost(host, forwarded) }
-                        if (targets.isNotEmpty()) {
-                            _state.value = _state.value.copy(
-                                relayedPacketCount = _state.value.relayedPacketCount + 1,
-                            )
-                        }
+                        sendRawToHost(remoteHost!!, ack)
                     }
                 }
             }
@@ -710,27 +667,31 @@ class WifiDirectRelayEngine(private val context: Context) {
         if (packet.kind != PacketKind.ACK && packet.kind != PacketKind.HELLO) {
             synchronized(seenPackets) { seenPackets.add(packet.packetId) }
         }
-        val selfIps = getLocalIpAddresses()
-        val directTarget = peerIpByNodeId[packet.recipientId]
-        val targets = buildSet {
-            if (!directTarget.isNullOrBlank() && directTarget !in selfIps) add(directTarget)
-            knownRemoteHosts.filterTo(this) { it !in selfIps }
-            val owner = _state.value.groupOwnerAddress
-            if (!owner.isNullOrBlank() && owner !in selfIps) add(owner)
+        repeat(2) { attempt ->
+            val selfIps = getLocalIpAddresses()
+            val directTarget = peerIpByNodeId[packet.recipientId]
+            val targets = buildSet {
+                if (!directTarget.isNullOrBlank() && directTarget !in selfIps) add(directTarget)
+                knownRemoteHosts.filterTo(this) { it !in selfIps }
+                val owner = _state.value.groupOwnerAddress
+                if (!owner.isNullOrBlank() && owner !in selfIps) add(owner)
+            }
+            for (host in targets) {
+                if (sendRawToHost(host, packet)) return true
+            }
+            if (attempt == 0) {
+                requestConnectionInfo()
+                delay(650L)
+            }
         }
-        if (targets.isEmpty()) return false
-        var anyDelivered = false
-        for (host in targets) {
-            if (sendRawToHost(host, packet)) anyDelivered = true
-        }
-        return anyDelivered
+        return false
     }
 
     private fun sendRawToHost(host: String, packet: RelayPacket): Boolean {
         return runCatching {
             Socket().use { socket ->
                 socket.tcpNoDelay = true
-                socket.connect(InetSocketAddress(host, MESH_PORT), 2_000)
+                socket.connect(InetSocketAddress(host, MESH_PORT), 2_500)
                 socket.getOutputStream().use { out ->
                     out.write(packet.toJsonLine().toByteArray(Charsets.UTF_8))
                     out.flush()

@@ -17,6 +17,15 @@ interface RelayDao {
     @Query("SELECT * FROM chat_threads WHERE chatId = :chatId LIMIT 1")
     suspend fun getChatById(chatId: String): ChatThreadEntity?
 
+    @Query("SELECT * FROM chat_threads WHERE peerId = :peerId LIMIT 1")
+    suspend fun getChatByPeerId(peerId: String): ChatThreadEntity?
+
+    @Query("SELECT * FROM chat_threads WHERE deviceAddress = :deviceAddress AND deviceAddress != '' LIMIT 1")
+    suspend fun getChatByDeviceAddress(deviceAddress: String): ChatThreadEntity?
+
+    @Query("UPDATE messages SET chatId = :newChatId WHERE chatId = :oldChatId")
+    suspend fun moveMessagesToChat(oldChatId: String, newChatId: String)
+
     @Query("SELECT * FROM chat_threads")
     suspend fun getAllChatsSnapshot(): List<ChatThreadEntity>
 

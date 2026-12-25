@@ -1,6 +1,6 @@
 {
-  "name": "Relay",
-  "description": "Offline Wi-Fi Direct mesh chat and direct-link call app with Liquid Glass dark UI, end-to-end encryption, per-chat themes, locks, and local backup.",
+  "name": "OF Chat",
+  "description": "Offline direct Wi-Fi P2P chat and call app with end-to-end encryption, background popups, per-chat themes, locks, and local backup.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

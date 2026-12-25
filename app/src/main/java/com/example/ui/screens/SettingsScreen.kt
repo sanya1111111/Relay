@@ -98,7 +98,7 @@ fun SettingsScreen(
         listOf(
             "Verify 2-device Wi-Fi Direct pairing prompt & reconnect after Wi-Fi toggle",
             "Confirm Find & Connect remain disabled when Location or permission is missing",
-            "Measure idle battery drain over 2 hours with Relay Forwarding enabled",
+            "Check background heads-up notifications for calls, messages & connection",
             "Check device thermal state after 15 min continuous messaging + voice notes",
             "Verify JSON backup export & restore preserves messages and per-chat themes",
             "Confirm per-chat PIN lock re-locks automatically when navigating back",
@@ -126,14 +126,14 @@ fun SettingsScreen(
             GlassCard(contentPadding = PaddingValues(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     MonogramAvatar(
-                        name = profile.displayName.ifBlank { "R" },
+                        name = profile.displayName.ifBlank { "O" },
                         avatarUri = profile.avatarUri,
                         size = 58.dp,
                     )
                     Spacer(modifier = Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = profile.displayName.ifBlank { "Relay Node" },
+                            text = profile.displayName.ifBlank { "OF Chat User" },
                             style = MaterialTheme.typography.titleLarge,
                             color = TextPrimary,
                         )
@@ -201,7 +201,7 @@ fun SettingsScreen(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Intermediate relay nodes forward AES-256-GCM ciphertext without reading plaintext. Routing metadata (hop count, packet ID, recipient ID, timing) remains visible to relay hops.",
+                        text = "OF Chat connects phones directly over Wi-Fi Direct with ECDH P-256 + AES-256-GCM end-to-end encryption.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary,
                     )
@@ -235,7 +235,7 @@ fun SettingsScreen(
                     Button(
                         onClick = {
                             val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
-                            exportLauncher.launch("relay_backup_$stamp.json")
+                            exportLauncher.launch("ofchat_backup_$stamp.json")
                         },
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = AccentIce, contentColor = ObsidianBg),
@@ -377,7 +377,7 @@ private fun EditProfileDialog(
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     MonogramAvatar(
-                        name = name.ifBlank { "R" },
+                        name = name.ifBlank { "O" },
                         avatarUri = when {
                             newAvatar != null -> newAvatar.toString()
                             keepExisting -> profile.avatarUri

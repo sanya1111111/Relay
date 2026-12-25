@@ -1,11 +1,18 @@
 package com.example
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -54,9 +61,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.p2p.RelayEngineHolder
+import com.example.p2p.RelayMeshService
 import com.example.ui.MainTab
 import com.example.ui.RelayViewModel
 import com.example.ui.components.ObsidianGlassBackground
@@ -80,6 +90,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleNotificationIntent(intent)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -91,10 +102,34 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNotificationIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        RelayEngineHolder.isAppInForeground = true
+    }
+
+    override fun onStop() {
+        RelayEngineHolder.isAppInForeground = false
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         // Re-check Wi-Fi, Location, and runtime permissions cleanly whenever returning from Settings
         viewModel.refreshEnvironment()
+    }
+
+    private fun handleNotificationIntent(intent: Intent?) {
+        val chatId = intent?.getStringExtra(RelayMeshService.EXTRA_OPEN_CHAT_ID)
+        if (!chatId.isNullOrBlank()) {
+            RelayEngineHolder.openChatIdFromNotification.value = chatId
+            intent.removeExtra(RelayMeshService.EXTRA_OPEN_CHAT_ID)
+        }
     }
 }
 
@@ -130,6 +165,23 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
         return
     }
 
+    val context = LocalContext.current
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { }
+
+    LaunchedEffect(loadedProfile.onboardingCompleted) {
+        if (loadedProfile.onboardingCompleted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         when {
             !loadedProfile.onboardingCompleted -> {
@@ -156,10 +208,13 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
 
             openChat != null -> {
                 val chat = openChat!!
+                val peerConnected = remember(chat, p2pState) { viewModel.isChatPeerConnected(chat) }
                 ChatScreen(
                     chat = chat,
                     messages = openChatMessages,
                     isUnlocked = chat.chatId in unlockedChatIds,
+                    isPeerConnected = peerConnected,
+                    onConnectPeer = { viewModel.connectToChatPeer(chat) },
                     onBack = { viewModel.closeChat() },
                     onVerifyPin = { pin -> viewModel.unlockChatWithPin(chat, pin) },
                     onBiometricUnlocked = { viewModel.unlockChatBiometric(chat.chatId) },
@@ -342,13 +397,10 @@ private fun MainTabContent(
             MainTab.DISCOVER -> DiscoverScreen(
                 gate = gate,
                 p2pState = p2pState,
-                relayEnabled = profile.relayServiceEnabled,
                 onRefreshEnvironment = { viewModel.refreshEnvironment() },
                 onFindPeers = { viewModel.discoverPeers() },
-                onConnectPeer = { viewModel.connectToPeer(it) },
-                onOpenPeerChat = { viewModel.openPeerChat(it) },
+                onConnectPeer = { viewModel.addAndConnectPeer(it) },
                 onDisconnect = { viewModel.p2pEngine.disconnect() },
-                onToggleRelay = { viewModel.setRelayServiceEnabled(it) },
             )
 
             MainTab.SETTINGS -> SettingsScreen(

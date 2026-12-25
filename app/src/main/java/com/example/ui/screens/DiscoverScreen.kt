@@ -31,7 +31,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Security
@@ -42,12 +42,12 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -71,7 +71,6 @@ import com.example.ui.theme.AccentIce
 import com.example.ui.theme.GlassHairline
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.StatusReady
-import com.example.ui.theme.StatusRelay
 import com.example.ui.theme.StatusWarning
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
@@ -81,13 +80,10 @@ import com.example.ui.theme.TextTertiary
 fun DiscoverScreen(
     gate: EnvironmentGateState,
     p2pState: P2pEngineState,
-    relayEnabled: Boolean,
     onRefreshEnvironment: () -> Unit,
     onFindPeers: () -> Unit,
     onConnectPeer: (DiscoveredPeer) -> Unit,
-    onOpenPeerChat: (DiscoveredPeer) -> Unit,
     onDisconnect: () -> Unit,
-    onToggleRelay: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -111,7 +107,18 @@ fun DiscoverScreen(
         Unit
     }
 
-    val scanning = gate.isReadyForDiscovery && (p2pState.isDiscovering || (p2pState.continuousScanActive && p2pState.discoveredPeers.isEmpty() && !p2pState.isConnected))
+    // Show ONLY unconnected peers available to connect
+    val availablePeers by remember(p2pState.discoveredPeers, p2pState.connectedDeviceAddress) {
+        derivedStateOf {
+            val connAddr = p2pState.connectedDeviceAddress?.takeIf { it.isNotBlank() && it != "02:00:00:00:00:00" }
+            p2pState.discoveredPeers.filter { peer ->
+                !peer.isConnected && (connAddr == null || !peer.deviceAddress.equals(connAddr, ignoreCase = true))
+            }
+        }
+    }
+
+    val scanning = gate.isReadyForDiscovery &&
+        (p2pState.isDiscovering || (p2pState.continuousScanActive && availablePeers.isEmpty() && !p2pState.isConnected))
 
     val infiniteTransition = rememberInfiniteTransition(label = "radar_orb")
     val pulse1 by infiniteTransition.animateFloat(
@@ -141,19 +148,18 @@ fun DiscoverScreen(
         item(key = "header") {
             Column {
                 Text(
-                    text = "Radar",
+                    text = "Discover",
                     style = MaterialTheme.typography.headlineMedium,
                     color = TextPrimary,
                 )
                 Text(
-                    text = "Always scanning in the background for nearby Relay phones.",
+                    text = "Continuously scanning for available OF Chat phones to connect.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                 )
             }
         }
 
-        // Inline prompt ONLY when missing something
         if (!gate.isReadyForDiscovery) {
             item(key = "gate_compact") {
                 GlassCard(
@@ -191,7 +197,7 @@ fun DiscoverScreen(
             }
         }
 
-        // Central Circular Radar Button (spins until a signal is found!)
+        // Central Circular Radar Button
         item(key = "center_radar_orb") {
             Column(
                 modifier = Modifier
@@ -258,7 +264,7 @@ fun DiscoverScreen(
                     ) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Icon(
-                                imageVector = Icons.Rounded.Radar,
+                                imageVector = if (p2pState.isConnected) Icons.Rounded.CheckCircle else Icons.Rounded.Radar,
                                 contentDescription = "Scan for nearby phones",
                                 tint = when {
                                     p2pState.isConnected -> StatusReady
@@ -268,7 +274,7 @@ fun DiscoverScreen(
                                 modifier = Modifier
                                     .size(48.dp)
                                     .graphicsLayer {
-                                        rotationZ = if (scanning) spin else 0f
+                                        rotationZ = if (scanning && !p2pState.isConnected) spin else 0f
                                     },
                             )
                             Spacer(modifier = Modifier.height(6.dp))
@@ -289,7 +295,11 @@ fun DiscoverScreen(
 
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = p2pState.statusMessage,
+                    text = if (p2pState.isConnected && !p2pState.connectedPeerName.isNullOrBlank()) {
+                        "Connected to ${p2pState.connectedPeerName}"
+                    } else {
+                        p2pState.statusMessage
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                     textAlign = TextAlign.Center,
@@ -301,6 +311,7 @@ fun DiscoverScreen(
                     OutlinedButton(
                         onClick = onDisconnect,
                         shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.testTag("discover_disconnect_button"),
                     ) {
                         Text("Disconnect", color = StatusWarning)
                     }
@@ -308,22 +319,22 @@ fun DiscoverScreen(
             }
         }
 
-        // Discovered Peers — Tap name or button to connect & open chat!
-        if (p2pState.discoveredPeers.isNotEmpty()) {
+        // Only UNCONNECTED peers available to connect
+        if (availablePeers.isNotEmpty()) {
             item(key = "peers_header") {
-                SectionHeader("Detected Signals (${p2pState.discoveredPeers.size})")
+                SectionHeader("Available to Connect (${availablePeers.size})")
             }
-            items(items = p2pState.discoveredPeers, key = { it.deviceAddress }) { peer ->
+            items(items = availablePeers, key = { it.deviceAddress }) { peer ->
                 GlassCard(
                     contentPadding = PaddingValues(14.dp),
-                    borderColor = if (peer.isConnected) StatusReady.copy(alpha = 0.45f) else AccentIce.copy(alpha = 0.25f),
-                    onClick = {
-                        if (peer.isConnected) onOpenPeerChat(peer) else onConnectPeer(peer)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
+                    borderColor = AccentIce.copy(alpha = 0.25f),
+                    onClick = { onConnectPeer(peer) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("discover_peer_${peer.deviceAddress}"),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        MonogramAvatar(name = peer.deviceName, size = 48.dp, accentColor = if (peer.isConnected) StatusReady else AccentIce)
+                        MonogramAvatar(name = peer.deviceName, size = 48.dp, accentColor = AccentIce)
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -331,60 +342,25 @@ fun DiscoverScreen(
                                 style = MaterialTheme.typography.titleMedium,
                                 color = TextPrimary,
                             )
-                            Text(
-                                text = peer.statusLabel,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (peer.isConnected) StatusReady else TextSecondary,
-                            )
                             Spacer(modifier = Modifier.height(4.dp))
                             StatusPill(
-                                label = if (peer.isConnected) "PAIRED • TAP TO CHAT" else "DIRECT • TAP TO CONNECT",
-                                tint = if (peer.isConnected) StatusReady else AccentIce,
+                                label = peer.statusLabel.uppercase(),
+                                tint = AccentIce,
                             )
                         }
+                        Spacer(modifier = Modifier.width(8.dp))
                         Button(
-                            onClick = {
-                                if (peer.isConnected) onOpenPeerChat(peer) else onConnectPeer(peer)
-                            },
+                            onClick = { onConnectPeer(peer) },
                             enabled = gate.isReadyForDiscovery,
                             shape = RoundedCornerShape(14.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (peer.isConnected) StatusReady else AccentIce,
+                                containerColor = AccentIce,
                                 contentColor = ObsidianBg,
                             ),
                         ) {
-                            Text(if (peer.isConnected) "Chat" else "Connect")
+                            Text("Connect", fontWeight = FontWeight.SemiBold)
                         }
                     }
-                }
-            }
-        }
-
-        // Relay Node Switch
-        item(key = "relay_toggle") {
-            GlassCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Rounded.Hub,
-                        contentDescription = null,
-                        tint = if (relayEnabled) StatusRelay else TextTertiary,
-                        modifier = Modifier.size(22.dp),
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Relay Forwarding", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
-                        Text(
-                            text = "Forward encrypted packets for nearby Relay users (${p2pState.relayedPacketCount} relayed).",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary,
-                        )
-                    }
-                    Switch(
-                        checked = relayEnabled,
-                        onCheckedChange = onToggleRelay,
-                        colors = SwitchDefaults.colors(checkedThumbColor = ObsidianBg, checkedTrackColor = AccentIce),
-                        modifier = Modifier.testTag("relay_forwarding_switch"),
-                    )
                 }
             }
         }

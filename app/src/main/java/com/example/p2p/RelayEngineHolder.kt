@@ -5,11 +5,11 @@ import com.example.crypto.E2eeCryptoManager
 import com.example.data.RelayRepository
 import com.example.data.db.AppDatabase
 import com.example.data.prefs.LocalProfileStore
+import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * Application-scoped holder ensuring the ViewModel and [RelayMeshService] share the exact same
- * live [WifiDirectRelayEngine], TCP socket server, and Room-backed [RelayRepository].
- * This keeps peer connections alive when the Activity goes to background or is recreated.
+ * live [WifiDirectRelayEngine], [MediaStreamEngine], and Room-backed [RelayRepository].
  */
 object RelayEngineHolder {
 
@@ -27,6 +27,15 @@ object RelayEngineHolder {
 
     @Volatile
     private var mediaEngineInstance: MediaStreamEngine? = null
+
+    @Volatile
+    var isAppInForeground: Boolean = false
+
+    @Volatile
+    var openChatIdFromNotification: MutableStateFlow<String?> = MutableStateFlow(null)
+
+    @Volatile
+    var pendingCallAction: MutableStateFlow<Pair<RelayPacket, Boolean>?> = MutableStateFlow(null)
 
     fun getMediaEngine(): MediaStreamEngine {
         return mediaEngineInstance ?: synchronized(this) {

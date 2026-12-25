@@ -24,6 +24,13 @@ import kotlinx.coroutines.flow.Flow
 import java.io.File
 import java.util.UUID
 
+data class IncomingMessageInfo(
+    val chatId: String,
+    val senderName: String,
+    val previewText: String,
+    val isLocked: Boolean,
+)
+
 class RelayRepository(
     private val context: Context,
     private val dao: RelayDao,
@@ -38,84 +45,231 @@ class RelayRepository(
     fun observeChat(chatId: String): Flow<ChatThreadEntity?> = dao.observeChat(chatId)
     fun observeMessages(chatId: String): Flow<List<MessageEntity>> = dao.observeMessages(chatId)
 
-    /** Removes the old self-chat loopback thread so only real peer conversations exist. */
-    suspend fun removeSelfChat() {
-        dao.deleteMessagesForChat(LEGACY_SELF_CHAT_ID)
-        dao.deleteChat(LEGACY_SELF_CHAT_ID)
+    private fun cleanDeviceAddress(addr: String?): String {
+        val trimmed = addr?.trim().orEmpty()
+        return if (trimmed.isBlank() || trimmed == PLACEHOLDER_MAC) "" else trimmed
     }
 
-    suspend fun handlePeerHandshake(handshake: PeerHandshake) {
-        val chatId = "peer_${handshake.nodeId}"
-        val existing = dao.getChatById(chatId)
+    /** Removes legacy self-chat and merges any duplicate chat rows created for the same peer. */
+    suspend fun deduplicateChats() {
+        dao.deleteMessagesForChat(LEGACY_SELF_CHAT_ID)
+        dao.deleteChat(LEGACY_SELF_CHAT_ID)
+
+        val all = dao.getAllChatsSnapshot()
+            .filter { it.chatId != LEGACY_SELF_CHAT_ID }
+        if (all.size <= 1) return
+
+        val handledIds = mutableSetOf<String>()
+
+        // 1) Merge chats sharing the same real deviceAddress
+        val byAddress = all
+            .filter { cleanDeviceAddress(it.deviceAddress).isNotEmpty() }
+            .groupBy { cleanDeviceAddress(it.deviceAddress).lowercase() }
+        for ((_, group) in byAddress) {
+            if (group.size <= 1) continue
+            val kept = mergeChatGroup(group)
+            group.filter { it.chatId != kept.chatId }.forEach { handledIds.add(it.chatId) }
+        }
+
+        // 2) Merge chats sharing the same node-ID peerId
+        val remaining = dao.getAllChatsSnapshot().filter { it.chatId != LEGACY_SELF_CHAT_ID && it.chatId !in handledIds }
+        val byPeerId = remaining
+            .filter { it.peerId.startsWith("node-") }
+            .groupBy { it.peerId }
+        for ((_, group) in byPeerId) {
+            if (group.size <= 1) continue
+            mergeChatGroup(group)
+        }
+    }
+
+    private suspend fun mergeChatGroup(group: List<ChatThreadEntity>): ChatThreadEntity {
+        val canonical = group
+            .sortedWith(
+                compareByDescending<ChatThreadEntity> { it.peerId.startsWith("node-") }
+                    .thenByDescending { it.peerPublicKeyBase64.isNotBlank() }
+                    .thenByDescending { it.lastMessageTime },
+            )
+            .first()
+
+        var merged = canonical
+        for (dup in group) {
+            if (dup.chatId == canonical.chatId) continue
+            dao.moveMessagesToChat(dup.chatId, canonical.chatId)
+            val useDupPreview = dup.lastMessageTime > merged.lastMessageTime && dup.lastMessagePreview.isNotBlank()
+            merged = merged.copy(
+                peerName = if (merged.peerId.startsWith("node-") && merged.peerName.isNotBlank()) {
+                    merged.peerName
+                } else {
+                    dup.peerName.ifBlank { merged.peerName }
+                },
+                deviceAddress = cleanDeviceAddress(merged.deviceAddress).ifBlank { cleanDeviceAddress(dup.deviceAddress) },
+                peerPublicKeyBase64 = merged.peerPublicKeyBase64.ifBlank { dup.peerPublicKeyBase64 },
+                safetyNumber = merged.safetyNumber.ifBlank { dup.safetyNumber },
+                themeId = if (merged.themeId != "obsidian_slate") merged.themeId else dup.themeId,
+                lockEnabled = merged.lockEnabled || dup.lockEnabled,
+                pinSaltHex = merged.pinSaltHex.ifBlank { dup.pinSaltHex },
+                pinHashHex = merged.pinHashHex.ifBlank { dup.pinHashHex },
+                biometricEnabled = merged.biometricEnabled || dup.biometricEnabled,
+                lastMessagePreview = if (useDupPreview) dup.lastMessagePreview else merged.lastMessagePreview,
+                lastMessageTime = maxOf(merged.lastMessageTime, dup.lastMessageTime),
+                unreadCount = merged.unreadCount + dup.unreadCount,
+                linkType = LinkType.DIRECT,
+                hopCount = 1,
+            )
+            dao.deleteChat(dup.chatId)
+        }
+        dao.upsertChat(merged)
+        return merged
+    }
+
+    /** Removes the old self-chat loopback thread so only real peer conversations exist. */
+    suspend fun removeSelfChat() {
+        deduplicateChats()
+    }
+
+    /**
+     * Handles an incoming direct HELLO handshake, merging any temporary `p2p_<MAC>` row
+     * into the single canonical `peer_<nodeId>` chat so duplicate names never appear.
+     */
+    suspend fun handlePeerHandshake(handshake: PeerHandshake): String {
+        val canonicalChatId = "peer_${handshake.nodeId}"
+        val realAddr = cleanDeviceAddress(handshake.deviceAddress)
+            .ifBlank { cleanDeviceAddress(p2pEngine.state.value.connectedDeviceAddress) }
+
+        val byCanonicalId = dao.getChatById(canonicalChatId)
+        val byPeerId = dao.getChatByPeerId(handshake.nodeId)
+        val byAddress = if (realAddr.isNotEmpty()) dao.getChatByDeviceAddress(realAddr) else null
+
         val safety = crypto.computeSafetyNumber(handshake.publicKeyBase64)
         val now = System.currentTimeMillis()
-        if (existing == null) {
-            dao.upsertChat(
-                ChatThreadEntity(
-                    chatId = chatId,
-                    peerId = handshake.nodeId,
-                    peerName = handshake.displayName.ifBlank { "Nearby Peer" },
-                    peerBio = "Direct Wi-Fi P2P • Connected",
-                    themeId = "obsidian_slate",
-                    lastMessagePreview = "Connected — encrypted link ready",
-                    lastMessageTime = now,
-                    linkType = LinkType.DIRECT,
-                    hopCount = 1,
-                    safetyNumber = safety,
-                    peerPublicKeyBase64 = handshake.publicKeyBase64,
-                    deviceAddress = handshake.deviceAddress,
-                ),
+        val displayName = handshake.displayName.ifBlank { "OF Chat Peer" }
+
+        // Gather all existing rows referring to this same physical peer
+        val matches = listOfNotNull(byCanonicalId, byPeerId, byAddress).distinctBy { it.chatId }
+
+        if (matches.isEmpty()) {
+            val chat = ChatThreadEntity(
+                chatId = canonicalChatId,
+                peerId = handshake.nodeId,
+                peerName = displayName,
+                peerBio = "Direct Wi-Fi P2P • Connected",
+                themeId = "obsidian_slate",
+                lastMessagePreview = "Connected — encrypted link ready",
+                lastMessageTime = now,
+                linkType = LinkType.DIRECT,
+                hopCount = 1,
+                safetyNumber = safety,
+                peerPublicKeyBase64 = handshake.publicKeyBase64,
+                deviceAddress = realAddr,
             )
-        } else {
-            dao.upsertChat(
-                existing.copy(
-                    peerId = handshake.nodeId,
-                    peerName = handshake.displayName.ifBlank { existing.peerName },
-                    peerPublicKeyBase64 = handshake.publicKeyBase64.ifBlank { existing.peerPublicKeyBase64 },
-                    safetyNumber = safety,
-                    deviceAddress = handshake.deviceAddress.ifBlank { existing.deviceAddress },
-                    linkType = LinkType.DIRECT,
-                    hopCount = 1,
-                ),
-            )
+            dao.upsertChat(chat)
+            return canonicalChatId
         }
+
+        // Preserve metadata/messages from every matched row into canonicalChatId
+        val base = byCanonicalId ?: matches.first()
+        var merged = base.copy(
+            chatId = canonicalChatId,
+            peerId = handshake.nodeId,
+            peerName = displayName,
+            peerBio = "Direct Wi-Fi P2P • Connected",
+            peerPublicKeyBase64 = handshake.publicKeyBase64.ifBlank { base.peerPublicKeyBase64 },
+            safetyNumber = safety.ifBlank { base.safetyNumber },
+            deviceAddress = realAddr.ifBlank { cleanDeviceAddress(base.deviceAddress) },
+            linkType = LinkType.DIRECT,
+            hopCount = 1,
+        )
+
+        for (old in matches) {
+            if (old.chatId == canonicalChatId) continue
+            dao.moveMessagesToChat(old.chatId, canonicalChatId)
+            val useOldPreview = old.lastMessageTime > merged.lastMessageTime && old.lastMessagePreview.isNotBlank()
+            merged = merged.copy(
+                themeId = if (merged.themeId != "obsidian_slate") merged.themeId else old.themeId,
+                lockEnabled = merged.lockEnabled || old.lockEnabled,
+                pinSaltHex = merged.pinSaltHex.ifBlank { old.pinSaltHex },
+                pinHashHex = merged.pinHashHex.ifBlank { old.pinHashHex },
+                biometricEnabled = merged.biometricEnabled || old.biometricEnabled,
+                lastMessagePreview = if (useOldPreview) old.lastMessagePreview else merged.lastMessagePreview,
+                lastMessageTime = maxOf(merged.lastMessageTime, old.lastMessageTime),
+                unreadCount = merged.unreadCount + old.unreadCount,
+                deviceAddress = merged.deviceAddress.ifBlank { cleanDeviceAddress(old.deviceAddress) },
+            )
+            dao.deleteChat(old.chatId)
+        }
+
+        dao.upsertChat(merged)
+        return canonicalChatId
     }
 
     suspend fun openOrCreatePeerChat(
         peerId: String,
         peerName: String,
         deviceAddress: String,
-        hopCount: Int = 1,
-        linkType: String = LinkType.DIRECT,
         peerPubKey: String = "",
+        preferIncomingDisplayName: Boolean = false,
     ): String {
+        val realAddr = cleanDeviceAddress(deviceAddress)
         val connectedNodeId = p2pEngine.state.value.connectedPeerNodeId
-        val effectivePeerId = connectedNodeId?.takeIf { peerId.startsWith("p2p_") } ?: peerId
-        val chatId = if (effectivePeerId.startsWith("node-")) {
-            "peer_$effectivePeerId"
+        val connectedAddr = cleanDeviceAddress(p2pEngine.state.value.connectedDeviceAddress)
+
+        // Reuse existing node-ID chat if this device address is already paired with it
+        val existingByAddr = if (realAddr.isNotEmpty()) dao.getChatByDeviceAddress(realAddr) else null
+        val existingByPeerId = if (peerId.startsWith("node-")) dao.getChatByPeerId(peerId) else null
+        val existingByConnected = if (
+            peerId.startsWith("p2p_") &&
+            connectedNodeId != null &&
+            realAddr.isNotEmpty() &&
+            realAddr.equals(connectedAddr, ignoreCase = true)
+        ) {
+            dao.getChatByPeerId(connectedNodeId)
+        } else null
+
+        val existing = existingByPeerId ?: existingByConnected ?: existingByAddr
+        if (existing != null) {
+            val shouldUpdateName = preferIncomingDisplayName && peerName.isNotBlank()
+            val updatedAddr = cleanDeviceAddress(existing.deviceAddress).ifBlank { realAddr }
+            val updatedKey = existing.peerPublicKeyBase64.ifBlank { peerPubKey }
+            val updatedSafety = if (peerPubKey.isNotBlank()) crypto.computeSafetyNumber(peerPubKey) else existing.safetyNumber
+            if (shouldUpdateName || updatedAddr != existing.deviceAddress || updatedKey != existing.peerPublicKeyBase64) {
+                dao.upsertChat(
+                    existing.copy(
+                        peerName = if (shouldUpdateName) peerName else existing.peerName,
+                        deviceAddress = updatedAddr,
+                        peerPublicKeyBase64 = updatedKey,
+                        safetyNumber = updatedSafety,
+                        linkType = LinkType.DIRECT,
+                        hopCount = 1,
+                    ),
+                )
+            }
+            return existing.chatId
+        }
+
+        val chatId = if (peerId.startsWith("node-")) {
+            "peer_$peerId"
         } else {
-            "peer_${deviceAddress.ifBlank { effectivePeerId }.replace(":", "")}"
+            val idSeed = realAddr.ifBlank { peerId }.replace(":", "")
+            "peer_$idSeed"
         }
-        val existing = dao.getChatById(chatId)
+
         val safety = crypto.computeSafetyNumber(peerPubKey)
-        if (existing == null) {
-            dao.upsertChat(
-                ChatThreadEntity(
-                    chatId = chatId,
-                    peerId = effectivePeerId,
-                    peerName = peerName,
-                    peerBio = if (hopCount == 1) "Direct Wi-Fi P2P peer" else "Relayed peer ($hopCount hops)",
-                    themeId = "obsidian_slate",
-                    lastMessagePreview = "Peer added — ready to chat",
-                    lastMessageTime = System.currentTimeMillis(),
-                    linkType = linkType,
-                    hopCount = hopCount,
-                    safetyNumber = safety,
-                    peerPublicKeyBase64 = peerPubKey,
-                    deviceAddress = deviceAddress,
-                ),
-            )
-        }
+        dao.upsertChat(
+            ChatThreadEntity(
+                chatId = chatId,
+                peerId = peerId,
+                peerName = peerName.ifBlank { "OF Chat Peer" },
+                peerBio = "Direct Wi-Fi P2P peer",
+                themeId = "obsidian_slate",
+                lastMessagePreview = "Peer added — tap Connect to chat",
+                lastMessageTime = System.currentTimeMillis(),
+                linkType = LinkType.DIRECT,
+                hopCount = 1,
+                safetyNumber = safety,
+                peerPublicKeyBase64 = peerPubKey,
+                deviceAddress = realAddr,
+            ),
+        )
         return chatId
     }
 
@@ -133,11 +287,6 @@ class RelayRepository(
         val msgId = UUID.randomUUID().toString()
         val envelope = crypto.encryptForPeer(trimmed, chat.peerPublicKeyBase64)
 
-        val relayPath = when (chat.linkType) {
-            LinkType.RELAY -> "$senderId → relay → ${chat.peerName}"
-            else -> "$senderId → direct"
-        }
-
         dao.upsertMessage(
             MessageEntity(
                 messageId = msgId,
@@ -147,8 +296,8 @@ class RelayRepository(
                 type = MessageType.TEXT,
                 textContent = trimmed,
                 isJumboEmoji = analysis.isJumbo,
-                hopCount = chat.hopCount,
-                relayPath = relayPath,
+                hopCount = 1,
+                relayPath = "direct P2P",
                 encryptedPreview = envelope.previewTag,
                 deliveryState = DeliveryState.SENDING,
                 timestampMillis = now,
@@ -156,7 +305,7 @@ class RelayRepository(
         )
         dao.updateChatPreview(chatId, trimmed, now, 0)
 
-        // If peer hasn't completed node-ID handshake yet, use DIRECT so 1-hop receiver never drops it.
+        // Use DIRECT fallback if peer hasn't completed node-ID handshake yet
         val recipientId = if (chat.peerId.startsWith("node-")) chat.peerId else "DIRECT"
         val packet = RelayPacket(
             packetId = msgId,
@@ -168,8 +317,8 @@ class RelayRepository(
             messageType = MessageType.TEXT,
             ciphertextBase64 = envelope.ciphertextBase64,
             ivBase64 = envelope.ivBase64,
-            hopCount = chat.hopCount,
-            ttl = 4,
+            hopCount = 1,
+            ttl = 1,
             visitedNodes = listOf(senderId),
             timestampMillis = now,
         )
@@ -191,8 +340,8 @@ class RelayRepository(
         displayName: String,
         sizeBytes: Long,
         audioDurationSec: Int = 0,
-    ) {
-        val chat = dao.getChatById(chatId) ?: return
+    ): Boolean {
+        val chat = dao.getChatById(chatId) ?: return false
         val now = System.currentTimeMillis()
         val msgId = UUID.randomUUID().toString()
         val envelope = crypto.encryptForPeer("$type:$displayName:$sizeBytes", chat.peerPublicKeyBase64)
@@ -209,7 +358,7 @@ class RelayRepository(
                 mediaName = displayName,
                 mediaSizeBytes = sizeBytes,
                 audioDurationSec = audioDurationSec,
-                hopCount = chat.hopCount,
+                hopCount = 1,
                 relayPath = "direct P2P transfer",
                 encryptedPreview = envelope.previewTag,
                 deliveryState = DeliveryState.SENDING,
@@ -224,7 +373,6 @@ class RelayRepository(
         }
         dao.updateChatPreview(chatId, preview, now, 0)
 
-        // Inline small files / voice notes / compressed photos (<= 512 KB) for instant P2P delivery
         val inlineBase64 = runCatching {
             val path = Uri.parse(uri).path ?: return@runCatching ""
             val file = File(path)
@@ -250,13 +398,14 @@ class RelayRepository(
             mediaName = displayName,
             mediaSizeBytes = sizeBytes,
             audioDurationSec = audioDurationSec,
-            hopCount = chat.hopCount,
-            ttl = 4,
+            hopCount = 1,
+            ttl = 1,
             visitedNodes = listOf(senderId),
             timestampMillis = now,
         )
         val sent = p2pEngine.transmitPacket(packet)
         dao.updateMessageState(msgId, if (sent) DeliveryState.SENT else DeliveryState.FAILED)
+        return sent
     }
 
     suspend fun sendCallSignal(
@@ -288,8 +437,14 @@ class RelayRepository(
         dao.updateMessageState(messageId, DeliveryState.DELIVERED)
     }
 
-    suspend fun logCallEvent(chatId: String, senderId: String, isVideo: Boolean, durationSec: Int, labelOverride: String? = null) {
-        val chat = dao.getChatById(chatId) ?: return
+    suspend fun logCallEvent(
+        chatId: String,
+        senderId: String,
+        isVideo: Boolean,
+        durationSec: Int,
+        labelOverride: String? = null,
+    ) {
+        if (dao.getChatById(chatId) == null) return
         val now = System.currentTimeMillis()
         val label = labelOverride ?: if (isVideo) {
             if (durationSec > 0) "Video call • ${durationSec}s" else "Missed video call"
@@ -305,8 +460,8 @@ class RelayRepository(
                 type = if (isVideo) MessageType.CALL_VIDEO else MessageType.CALL_AUDIO,
                 textContent = label,
                 audioDurationSec = durationSec,
-                hopCount = chat.hopCount,
-                relayPath = "direct 1-hop link",
+                hopCount = 1,
+                relayPath = "direct P2P",
                 encryptedPreview = "udp:pcm-jpeg",
                 deliveryState = DeliveryState.DELIVERED,
                 timestampMillis = now,
@@ -315,20 +470,19 @@ class RelayRepository(
         dao.updateChatPreview(chatId, label, now, 0)
     }
 
-    suspend fun handleIncomingPacket(packet: RelayPacket) {
+    suspend fun handleIncomingPacket(packet: RelayPacket): IncomingMessageInfo {
         val plaintext = crypto.decryptFromPeer(
             ciphertextBase64 = packet.ciphertextBase64,
             ivBase64 = packet.ivBase64,
             peerPublicKeyBase64 = packet.senderPublicKeyBase64,
-        ) ?: "[Encrypted packet — verify keys]"
+        ) ?: "[Encrypted message — verify keys]"
 
         val chatId = openOrCreatePeerChat(
             peerId = packet.senderId,
             peerName = packet.senderName,
             deviceAddress = packet.senderDeviceAddress,
-            hopCount = packet.hopCount,
-            linkType = if (packet.hopCount > 1) LinkType.RELAY else LinkType.DIRECT,
             peerPubKey = packet.senderPublicKeyBase64,
+            preferIncomingDisplayName = true,
         )
 
         var savedMediaUri: String? = null
@@ -375,14 +529,21 @@ class RelayRepository(
                 mediaSizeBytes = packet.mediaSizeBytes,
                 audioDurationSec = packet.audioDurationSec,
                 isJumboEmoji = analysis.isJumbo,
-                hopCount = packet.hopCount,
-                relayPath = (packet.visitedNodes + "you").joinToString(" → "),
+                hopCount = 1,
+                relayPath = "direct P2P",
                 encryptedPreview = "gcm:${packet.ciphertextBase64.take(14)}…",
                 deliveryState = DeliveryState.DELIVERED,
                 timestampMillis = packet.timestampMillis,
             ),
         )
         dao.updateChatPreview(chatId, displayText, packet.timestampMillis, unread)
+
+        return IncomingMessageInfo(
+            chatId = chatId,
+            senderName = existing?.peerName?.ifBlank { packet.senderName } ?: packet.senderName.ifBlank { "OF Chat Peer" },
+            previewText = if (existing?.lockEnabled == true) "Locked message" else displayText,
+            isLocked = existing?.lockEnabled == true,
+        )
     }
 
     suspend fun setChatTheme(chatId: String, themeId: String) = dao.updateChatTheme(chatId, themeId)
@@ -433,11 +594,13 @@ class RelayRepository(
             if (payload.peers.isNotEmpty()) dao.upsertPeers(payload.peers)
             if (payload.chats.isNotEmpty()) dao.upsertChats(payload.chats.filter { it.chatId != LEGACY_SELF_CHAT_ID })
             if (payload.messages.isNotEmpty()) dao.upsertMessages(payload.messages.filter { it.chatId != LEGACY_SELF_CHAT_ID })
+            deduplicateChats()
             "Restored ${payload.chats.count { it.chatId != LEGACY_SELF_CHAT_ID }} chats."
         }
     }
 
     companion object {
         const val LEGACY_SELF_CHAT_ID = "self_loopback_notes"
+        const val PLACEHOLDER_MAC = "02:00:00:00:00:00"
     }
 }

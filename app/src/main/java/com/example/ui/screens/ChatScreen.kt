@@ -58,6 +58,8 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -130,6 +132,8 @@ fun ChatScreen(
     chat: ChatThreadEntity,
     messages: List<MessageEntity>,
     isUnlocked: Boolean,
+    isPeerConnected: Boolean,
+    onConnectPeer: () -> Unit,
     onBack: () -> Unit,
     onVerifyPin: (String) -> Boolean,
     onBiometricUnlocked: () -> Unit,
@@ -290,14 +294,15 @@ fun ChatScreen(
                             )
                         }
                     }
-                    val subtitle = when (chat.linkType) {
-                        LinkType.RELAY -> "Relayed • ${chat.hopCount} hops • No live video"
-                        else -> "Direct Wi-Fi P2P • 1 hop • E2EE"
+                    val subtitle = if (isPeerConnected) {
+                        "Connected • Direct Wi-Fi P2P • E2EE"
+                    } else {
+                        "Offline • Tap Connect to pair"
                     }
                     Text(
                         text = subtitle,
                         style = MaterialTheme.typography.labelSmall,
-                        color = palette.accent,
+                        color = if (isPeerConnected) StatusReady else StatusWarning,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -310,7 +315,7 @@ fun ChatScreen(
                     Icon(
                         imageVector = Icons.Rounded.Call,
                         contentDescription = stringResource(R.string.cd_audio_call),
-                        tint = TextPrimary,
+                        tint = if (isPeerConnected) TextPrimary else TextTertiary,
                         modifier = Modifier.size(21.dp),
                     )
                 }
@@ -322,7 +327,7 @@ fun ChatScreen(
                     Icon(
                         imageVector = Icons.Rounded.Videocam,
                         contentDescription = stringResource(R.string.cd_video_call),
-                        tint = if (chat.hopCount > 1) TextTertiary else TextPrimary,
+                        tint = if (isPeerConnected) TextPrimary else TextTertiary,
                         modifier = Modifier.size(22.dp),
                     )
                 }
@@ -386,6 +391,52 @@ fun ChatScreen(
                                 onDeleteChat()
                             },
                         )
+                    }
+                }
+            }
+
+            // In-chat Connect banner when peer is not currently connected
+            AnimatedVisibility(visible = !isPeerConnected) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(StatusWarning.copy(alpha = 0.14f))
+                        .border(0.5.dp, StatusWarning.copy(alpha = 0.35f))
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WifiOff,
+                        contentDescription = null,
+                        tint = StatusWarning,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Not connected",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = TextPrimary,
+                        )
+                        Text(
+                            text = "কানেক্ট করতে পাশে চাপুন",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary,
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = onConnectPeer,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = StatusReady,
+                            contentColor = ObsidianBg,
+                        ),
+                        modifier = Modifier.testTag("chat_connect_peer_button"),
+                    ) {
+                        Icon(Icons.Rounded.Wifi, null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Connect", fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -730,7 +781,7 @@ fun ChatScreen(
                         )
                     }
                     Text(
-                        "Intermediate relay nodes only see routing headers (packet ID, recipient ID, hop TTL, timing) and forward ciphertext untouched. They cannot read message content, though basic metadata/traffic timing remains visible.",
+                        "OF Chat connects directly phone-to-phone over Wi-Fi Direct. Messages are end-to-end encrypted on your device before transmission.",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
@@ -941,13 +992,6 @@ private fun MessageBubbleRow(
                 style = MaterialTheme.typography.labelSmall,
                 color = TextTertiary,
             )
-            if (message.hopCount > 1) {
-                Text(
-                    text = "• ${message.hopCount}h",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = palette.accent,
-                )
-            }
             if (isOut) {
                 Icon(
                     imageVector = Icons.Rounded.DoneAll,

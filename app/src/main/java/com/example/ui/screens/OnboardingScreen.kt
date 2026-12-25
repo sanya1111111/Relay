@@ -154,12 +154,12 @@ fun OnboardingScreen(
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
-                            text = "Relay",
+                            text = "OF Chat",
                             style = MaterialTheme.typography.displaySmall,
                             color = TextPrimary,
                         )
                         Text(
-                            text = "Private offline mesh chat & direct calls.",
+                            text = "Private offline P2P chat & direct calls.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextSecondary,
                         )
@@ -332,7 +332,7 @@ fun OnboardingScreen(
                         )
                         Spacer(modifier = Modifier.width(12.dp))
                         Text(
-                            text = "Direct Wi-Fi P2P works peer-to-peer with Android OS pairing approval. Multi-hop relay only works across phones running Relay.",
+                            text = "OF Chat connects phones directly over Wi-Fi P2P with Android OS pairing approval and end-to-end encryption.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary,
                         )

@@ -57,8 +57,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.RelayRepository
 import com.example.data.db.ChatThreadEntity
-import com.example.data.db.LinkType
 import com.example.data.prefs.LocalProfile
 import com.example.p2p.DiscoveredPeer
 import com.example.p2p.EnvironmentGateState
@@ -73,7 +73,6 @@ import com.example.ui.theme.ChatThemes
 import com.example.ui.theme.GlassHairline
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.StatusReady
-import com.example.ui.theme.StatusRelay
 import com.example.ui.theme.StatusWarning
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
@@ -125,13 +124,24 @@ fun ChatsListScreen(
         }
     }
 
-    // Nearby signals discovered in background that are NOT yet added as chats
-    val newNearbyPeers by remember(p2pState.discoveredPeers, chats) {
+    // Nearby unconnected signals discovered in background that are NOT yet added as chats
+    val newNearbyPeers by remember(p2pState.discoveredPeers, p2pState.connectedDeviceAddress, chats) {
         derivedStateOf {
-            val existingAddresses = chats.mapNotNull { it.deviceAddress.ifBlank { null } }.toSet()
+            val existingAddresses = chats
+                .map { it.deviceAddress }
+                .filter { it.isNotBlank() && it != RelayRepository.PLACEHOLDER_MAC }
+                .map { it.lowercase() }
+                .toSet()
             val existingNames = chats.map { it.peerName.lowercase() }.toSet()
+            val connectedAddr = p2pState.connectedDeviceAddress
+                ?.takeIf { it.isNotBlank() && it != RelayRepository.PLACEHOLDER_MAC }
+                ?.lowercase()
             p2pState.discoveredPeers.filter { peer ->
-                peer.deviceAddress !in existingAddresses && peer.deviceName.lowercase() !in existingNames
+                val addr = peer.deviceAddress.lowercase()
+                !peer.isConnected &&
+                    addr != connectedAddr &&
+                    addr !in existingAddresses &&
+                    peer.deviceName.lowercase() !in existingNames
             }
         }
     }
@@ -147,19 +157,19 @@ fun ChatsListScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 MonogramAvatar(
-                    name = profile.displayName.ifBlank { "R" },
+                    name = profile.displayName.ifBlank { "O" },
                     avatarUri = profile.avatarUri,
                     size = 44.dp,
                 )
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Relay",
+                        text = "OF Chat",
                         style = MaterialTheme.typography.headlineMedium,
                         color = TextPrimary,
                     )
                     Text(
-                        text = profile.displayName.ifBlank { "Local node" },
+                        text = profile.displayName.ifBlank { "Local profile" },
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary,
                     )
@@ -371,7 +381,7 @@ fun ChatsListScreen(
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "When another phone running Relay comes in range, it will appear right here so you can tap Add to chat.",
+                            text = "When another phone running OF Chat comes in range, it will appear right here so you can tap Add to chat.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary,
                         )
@@ -382,7 +392,7 @@ fun ChatsListScreen(
                                 shape = RoundedCornerShape(14.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = AccentIce, contentColor = ObsidianBg),
                             ) {
-                                Text("Open Radar", fontWeight = FontWeight.SemiBold)
+                                Text("Open Discover", fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
@@ -390,8 +400,10 @@ fun ChatsListScreen(
             }
         } else {
             items(items = filteredChats, key = { it.chatId }) { chat ->
+                val connected = isChatConnected(chat, p2pState)
                 ChatThreadCard(
                     chat = chat,
+                    isConnected = connected,
                     onClick = { onOpenChat(chat.chatId) },
                 )
             }
@@ -429,9 +441,18 @@ private fun InlineGateRow(
     }
 }
 
+private fun isChatConnected(chat: ChatThreadEntity, p2pState: P2pEngineState): Boolean {
+    if (!p2pState.isConnected) return false
+    if (chat.peerId.isNotBlank() && p2pState.connectedPeerNodeId == chat.peerId) return true
+    val chatAddr = chat.deviceAddress.takeIf { it.isNotBlank() && it != RelayRepository.PLACEHOLDER_MAC }
+    val connAddr = p2pState.connectedDeviceAddress?.takeIf { it.isNotBlank() && it != RelayRepository.PLACEHOLDER_MAC }
+    return chatAddr != null && connAddr != null && chatAddr.equals(connAddr, ignoreCase = true)
+}
+
 @Composable
 private fun ChatThreadCard(
     chat: ChatThreadEntity,
+    isConnected: Boolean,
     onClick: () -> Unit,
 ) {
     val palette = ChatThemes.byId(chat.themeId)
@@ -526,8 +547,8 @@ private fun ChatThreadCard(
                 Spacer(modifier = Modifier.height(6.dp))
 
                 StatusPill(
-                    label = if (chat.linkType == LinkType.RELAY) "${chat.hopCount} HOPS • RELAY" else "DIRECT • 1 HOP",
-                    tint = if (chat.linkType == LinkType.RELAY) StatusRelay else StatusReady,
+                    label = if (isConnected) "CONNECTED • DIRECT" else "OFFLINE • TAP TO CONNECT",
+                    tint = if (isConnected) StatusReady else TextSecondary,
                     icon = Icons.Rounded.Shield,
                 )
             }
