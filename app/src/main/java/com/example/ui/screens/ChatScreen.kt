@@ -95,6 +95,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -110,7 +112,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -192,10 +196,13 @@ fun ChatScreen(
     transferProgress: Map<String, TransferProgress> = emptyMap(),
     approvalStatus: RequestStatus? = null,
     wallpaperUri: String? = null,
+    wallpaperBlurDp: Float = 0f,
+    peerTransport: String? = null,
     quickLikeEmoji: String = "👍",
     isPeerBlocked: Boolean = false,
     onToggleBlock: () -> Unit = {},
     onPickWallpaper: (Uri) -> Unit = {},
+    onWallpaperBlurChange: (Float) -> Unit = {},
     onClearWallpaper: () -> Unit = {},
     onSetQuickLikeEmoji: (String) -> Unit = {},
     onAcceptRequest: () -> Unit = {},
@@ -315,7 +322,6 @@ fun ChatScreen(
     ) { uri ->
         if (uri != null) {
             onPickWallpaper(uri)
-            showThemeSheet = false
         }
     }
 
@@ -448,16 +454,30 @@ fun ChatScreen(
         glowColor = palette.ambientGlow,
     ) {
         if (!wallpaperUri.isNullOrBlank()) {
+            val blurClamped = wallpaperBlurDp.coerceIn(0f, 25f)
+            val wallpaperModifier = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && blurClamped > 0.2f) {
+                Modifier
+                    .fillMaxSize()
+                    .blur(radius = blurClamped.dp, edgeTreatment = BlurredEdgeTreatment.Rectangle)
+            } else {
+                Modifier.fillMaxSize()
+            }
             AsyncImage(
                 model = wallpaperUri,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
+                modifier = wallpaperModifier,
             )
+            // Adaptive scrim keeps chat text crisp; adds soft frosted veil on API 24-30 where native blur is unavailable
+            val scrimAlpha = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && blurClamped > 0.2f) {
+                (0.56f + (blurClamped / 25f) * 0.26f).coerceIn(0.56f, 0.84f)
+            } else {
+                0.56f
+            }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(palette.backgroundBase.copy(alpha = 0.56f)),
+                    .background(palette.backgroundBase.copy(alpha = scrimAlpha)),
             )
         }
         Column(
@@ -525,7 +545,9 @@ fun ChatScreen(
                         approvalStatus == RequestStatus.PENDING_OUTGOING -> "Pending approval…"
                         isPeerConnected && isPeerRecording -> "Recording voice…"
                         isPeerConnected && isPeerTypingNow -> "Typing…"
-                        isPeerConnected && isApproved -> "Accepted • Direct Wi-Fi P2P • E2EE"
+                        isPeerConnected && isApproved ->
+                            if (peerTransport == "LAN") "Accepted • Same Wi-Fi (Router) • E2EE"
+                            else "Accepted • Direct Wi-Fi P2P • E2EE"
                         isPeerConnected -> "Connected • Approval required"
                         isPeerConnecting -> "Connecting…"
                         else -> "Disconnected"
@@ -1416,6 +1438,47 @@ fun ChatScreen(
                 }
 
                 if (!wallpaperUri.isNullOrBlank()) {
+                    val blurPercent = ((wallpaperBlurDp.coerceIn(0f, 25f) / 25f) * 100f).roundToInt()
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0x12FFFFFF))
+                            .border(0.7.dp, GlassHairline, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Background Blur",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TextPrimary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "$blurPercent%",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.accent,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        Slider(
+                            value = wallpaperBlurDp.coerceIn(0f, 25f),
+                            onValueChange = onWallpaperBlurChange,
+                            valueRange = 0f..25f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = palette.accent,
+                                activeTrackColor = palette.accent,
+                                inactiveTrackColor = GlassHairline,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("wallpaper_blur_slider"),
+                        )
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1872,7 +1935,10 @@ private fun PhotoAlbumCard(
 ) {
     val isOut = photos.first().isOutgoing
     val align = if (isOut) Alignment.End else Alignment.Start
-    val allDelivered = photos.all { it.deliveryState == DeliveryState.DELIVERED }
+    val allSeen = photos.all { it.deliveryState == DeliveryState.SEEN }
+    val allDelivered = photos.all {
+        it.deliveryState == DeliveryState.DELIVERED || it.deliveryState == DeliveryState.SEEN
+    }
     val anyQueued = photos.any { it.deliveryState == DeliveryState.QUEUED }
     val activeTransfer = photos.firstNotNullOfOrNull { msg ->
         transferProgress[msg.messageId]?.takeIf { it.percent < 100 }
@@ -2063,12 +2129,30 @@ private fun PhotoAlbumCard(
                         )
                     }
 
+                    allSeen -> {
+                        Icon(
+                            imageVector = Icons.Rounded.DoneAll,
+                            contentDescription = "Seen",
+                            tint = Color(0xFF38BDF8),
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+
                     allDelivered -> {
                         Icon(
                             imageVector = Icons.Rounded.DoneAll,
-                            contentDescription = "All delivered",
-                            tint = StatusReady,
+                            contentDescription = "Delivered",
+                            tint = TextSecondary,
                             modifier = Modifier.size(14.dp),
+                        )
+                    }
+
+                    else -> {
+                        Icon(
+                            imageVector = Icons.Rounded.Done,
+                            contentDescription = "Sent",
+                            tint = TextSecondary,
+                            modifier = Modifier.size(13.dp),
                         )
                     }
                 }
@@ -2769,11 +2853,20 @@ private fun MessageBubbleRow(
                         )
                     }
 
+                    message.deliveryState == DeliveryState.SEEN -> {
+                        Icon(
+                            imageVector = Icons.Rounded.DoneAll,
+                            contentDescription = "Seen",
+                            tint = Color(0xFF38BDF8),
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+
                     message.deliveryState == DeliveryState.DELIVERED -> {
                         Icon(
                             imageVector = Icons.Rounded.DoneAll,
-                            contentDescription = "Delivered 100%",
-                            tint = StatusReady,
+                            contentDescription = "Delivered",
+                            tint = TextSecondary,
                             modifier = Modifier.size(14.dp),
                         )
                     }

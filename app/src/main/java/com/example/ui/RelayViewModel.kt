@@ -8,6 +8,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.crypto.E2eeCryptoManager
+import com.example.data.AppThemeMode
 import com.example.data.ChatPrefsStore
 import com.example.data.ConnectionRequestItem
 import com.example.data.ConnectionRequestStore
@@ -105,8 +106,9 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     val messageMeta: StateFlow<Map<String, MessageMeta>> = metaStore.metaFlow
     val blockedPeerKeys: StateFlow<Set<String>> = chatPrefs.blockedFlow
     val chatWallpapers: StateFlow<Map<String, String>> = chatPrefs.wallpapersFlow
+    val wallpaperBlurs: StateFlow<Map<String, Float>> = chatPrefs.wallpaperBlurFlow
     val quickLikeEmojis: StateFlow<Map<String, String>> = chatPrefs.quickEmojisFlow
-    val isLightMode: StateFlow<Boolean> = chatPrefs.isLightModeFlow
+    val themeMode: StateFlow<AppThemeMode> = chatPrefs.themeModeFlow
 
     private val _environmentGate = MutableStateFlow(EnvironmentMonitor.check(application))
     val environmentGate: StateFlow<EnvironmentGateState> = _environmentGate.asStateFlow()
@@ -199,7 +201,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Clear typing/recording indicators immediately when a real message arrives or connection drops
+        // Clear typing/recording indicators immediately when a real message arrives or all connections drop
         viewModelScope.launch {
             p2pEngine.incomingPackets.collect { packet ->
                 typingTimeoutJobs.remove(packet.senderId)?.cancel()
@@ -218,11 +220,29 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             p2pEngine.state.collect { st ->
-                if (!st.isConnected && (_typingPeerIds.value.isNotEmpty() || _peerActivities.value.isNotEmpty())) {
+                if (!st.isConnected && st.connectedPeerTransports.isEmpty() &&
+                    (_typingPeerIds.value.isNotEmpty() || _peerActivities.value.isNotEmpty())
+                ) {
                     typingTimeoutJobs.values.forEach { it.cancel() }
                     typingTimeoutJobs.clear()
                     _typingPeerIds.value = emptySet()
                     _peerActivities.value = emptyMap()
+                }
+            }
+        }
+
+        // Automatically clear unread & send SEEN read receipts whenever incoming messages arrive in an open chat
+        viewModelScope.launch {
+            openChatMessages.collect { msgs ->
+                val openId = _openChatId.value ?: return@collect
+                if (RelayEngineHolder.isAppInForeground && RelayEngineHolder.activeOpenChatId == openId) {
+                    val hasIncoming = msgs.any { !it.isOutgoing }
+                    if (hasIncoming) {
+                        repository.markChatReadAndNotifyPeer(openId)
+                    } else {
+                        repository.clearUnread(openId)
+                    }
+                    RelayMeshService.cancelMessageNotification(getApplication(), openId)
                 }
             }
         }
@@ -295,7 +315,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                             mediaEngine.startCallMedia(
                                 peerHost = host,
                                 enableVideo = packet.isVideoCall,
-                                localBindIp = p2pEngine.getLocalP2pIp(),
+                                localBindIp = p2pEngine.getLocalIpForPeer(packet.senderId),
                                 context = getApplication(),
                             )
                         }
@@ -360,7 +380,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                         mediaEngine.startCallMedia(
                             peerHost = host,
                             enableVideo = current.isVideo,
-                            localBindIp = p2pEngine.getLocalP2pIp(),
+                            localBindIp = p2pEngine.getLocalIpForPeer(signal.senderId),
                             context = getApplication(),
                         )
                     } else {
@@ -402,8 +422,42 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     fun isChatBlocked(chat: ChatThreadEntity): Boolean =
         chatPrefs.isBlocked(chat.peerId, chat.deviceAddress)
 
-    fun toggleLightMode() {
-        chatPrefs.toggleLightMode()
+    fun getChatTransport(chat: ChatThreadEntity): String? =
+        p2pEngine.getPeerTransport(chat.peerId)
+
+    fun cycleThemeMode() {
+        val next = chatPrefs.cycleThemeMode()
+        val label = when (next) {
+            AppThemeMode.SYSTEM -> "Theme: System default"
+            AppThemeMode.LIGHT -> "Theme: Light mode"
+            AppThemeMode.DARK -> "Theme: Dark mode"
+        }
+        _toastMessage.tryEmit(label)
+    }
+
+    fun setChatWallpaperBlur(chatId: String, blurDp: Float) {
+        chatPrefs.setWallpaperBlur(chatId, blurDp)
+    }
+
+    fun resumeServiceIfStopped() {
+        if (!RelayEngineHolder.stoppedByUser) return
+        RelayEngineHolder.stoppedByUser = false
+        viewModelScope.launch {
+            val nodeId = profileStore.ensureNodeId()
+            val p = profileStore.profileFlow.first()
+            val avatarB64 = withContext(Dispatchers.IO) {
+                MediaHelper.encodeAvatarThumbnailBase64(p.avatarUri)
+            }
+            p2pEngine.start(
+                nodeId = nodeId,
+                displayName = p.displayName.ifBlank { "OF Chat User" },
+                publicKeyBase64 = crypto.getLocalPublicKeyBase64(),
+                bio = p.bio,
+                avatarBase64 = avatarB64,
+            )
+            RelayMeshService.start(getApplication())
+            refreshEnvironment()
+        }
     }
 
     fun toggleBlockChat(chat: ChatThreadEntity) {
@@ -414,11 +468,20 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
             if (_activeCall.value?.peerId == chat.peerId) {
                 endCall()
             }
-            // Sever socket and delete the Wi-Fi Direct group from Android system settings
-            if (isChatPeerConnected(chat) || isChatPeerConnecting(chat) || p2pState.value.groupFormed) {
-                p2pEngine.disconnect()
+            // Sever Same Wi-Fi LAN session if active
+            if (p2pEngine.getPeerTransport(chat.peerId) == "LAN") {
+                p2pEngine.disconnectLanPeer(chat.peerId)
             }
-            _toastMessage.tryEmit("Blocked ${chat.peerName}. Connection & Wi-Fi Direct group removed.")
+            // Sever socket and delete the Wi-Fi Direct group from Android system settings
+            if (p2pState.value.groupFormed || p2pState.value.isConnected || p2pState.value.isConnecting) {
+                val p2pPeer = p2pState.value.connectedPeerNodeId
+                val addrMatch = chat.deviceAddress.isNotBlank() &&
+                    chat.deviceAddress.equals(p2pState.value.connectedDeviceAddress, ignoreCase = true)
+                if (p2pPeer == chat.peerId || addrMatch || p2pPeer.isNullOrBlank()) {
+                    p2pEngine.disconnect()
+                }
+            }
+            _toastMessage.tryEmit("Blocked ${chat.peerName}. Connection closed.")
         } else {
             _toastMessage.tryEmit("Unblocked ${chat.peerName}.")
         }
@@ -458,6 +521,8 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
             as? android.app.NotificationManager
         nm?.cancel(RelayMeshService.REQUEST_NOTIFICATION_BASE + (item.peerId.hashCode() and 0x0FFF))
 
+        // Explicit Accept by the blocker unblocks the peer and unlocks chat
+        chatPrefs.unblock(item.peerId, item.deviceAddress)
         requestStore.markAccepted(
             peerId = item.peerId,
             peerName = item.peerName,
@@ -577,9 +642,19 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         requestStore.remove(peerId)
     }
 
-    fun disconnectPeer() {
+    fun disconnectPeer(peerId: String? = null) {
         if (_activeCall.value != null) {
             endCall()
+        }
+        if (!peerId.isNullOrBlank() && p2pEngine.getPeerTransport(peerId) == "LAN") {
+            p2pEngine.disconnectLanPeer(peerId)
+            _toastMessage.tryEmit("Same Wi-Fi connection closed.")
+            return
+        }
+        if (peerId.isNullOrBlank()) {
+            p2pState.value.connectedPeerTransports.forEach { (pid, t) ->
+                if (t == "LAN") p2pEngine.disconnectLanPeer(pid)
+            }
         }
         p2pEngine.disconnect()
         _toastMessage.tryEmit("Disconnected.")
@@ -669,12 +744,22 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
 
     fun connectToChatPeer(chat: ChatThreadEntity) {
         refreshEnvironment()
+        RelayMeshService.start(getApplication())
+        // Prefer Same Wi-Fi router link if peer is currently reachable on the same Wi-Fi network
+        val matchingLan = p2pState.value.lanPeers.firstOrNull { peer ->
+            (chat.peerId.isNotBlank() && peer.nodeId == chat.peerId) ||
+                peer.deviceName.equals(chat.peerName, ignoreCase = true)
+        }
+        if (matchingLan != null) {
+            p2pEngine.connectToLanPeer(matchingLan)
+            _toastMessage.tryEmit("Connecting to ${chat.peerName} via Same Wi-Fi…")
+            return
+        }
         val gate = _environmentGate.value
         if (!gate.isReadyForDiscovery) {
             _toastMessage.tryEmit("Turn on ${gate.missingItems.joinToString(", ")} first.")
             return
         }
-        RelayMeshService.start(getApplication())
         val realAddr = chat.deviceAddress.takeIf {
             it.isNotBlank() && it != RelayRepository.PLACEHOLDER_MAC
         }
@@ -691,6 +776,28 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     fun addAndConnectPeer(peer: DiscoveredPeer) {
         refreshEnvironment()
         RelayMeshService.start(getApplication())
+        if (peer.isLan) {
+            val targetPeerId = peer.nodeId.ifBlank { "lan_${peer.lanHost}" }
+            requestStore.upsertOutgoingRequest(
+                peerId = targetPeerId,
+                peerName = peer.deviceName,
+                deviceAddress = "",
+                publicKeyBase64 = peer.publicKeyBase64,
+            )
+            p2pEngine.connectToLanPeer(peer)
+            viewModelScope.launch {
+                val chatId = repository.openOrCreatePeerChat(
+                    peerId = targetPeerId,
+                    peerName = peer.deviceName,
+                    deviceAddress = "",
+                    peerPubKey = peer.publicKeyBase64,
+                    preferIncomingDisplayName = true,
+                )
+                openChat(chatId)
+                _toastMessage.tryEmit("Sending Same Wi-Fi request to ${peer.deviceName}…")
+            }
+            return
+        }
         val tempPeerId = "p2p_${peer.deviceAddress.replace(":", "")}"
         viewModelScope.launch {
             if (!peer.isConnected) {
@@ -708,10 +815,13 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openPeerChat(peer: DiscoveredPeer) {
         viewModelScope.launch {
+            val pid = if (peer.isLan && peer.nodeId.isNotBlank()) peer.nodeId else "p2p_${peer.deviceAddress.replace(":", "")}"
+            val addr = if (peer.isLan) "" else peer.deviceAddress
             val chatId = repository.openOrCreatePeerChat(
-                peerId = "p2p_${peer.deviceAddress.replace(":", "")}",
+                peerId = pid,
                 peerName = peer.deviceName,
-                deviceAddress = peer.deviceAddress,
+                deviceAddress = addr,
+                peerPubKey = peer.publicKeyBase64,
             )
             openChat(chatId)
         }
@@ -719,8 +829,9 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openChat(chatId: String) {
         _openChatId.value = chatId
+        RelayEngineHolder.activeOpenChatId = chatId
         viewModelScope.launch {
-            repository.clearUnread(chatId)
+            repository.markChatReadAndNotifyPeer(chatId)
         }
     }
 
@@ -731,6 +842,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
             _unlockedChatIds.value = _unlockedChatIds.value - current
         }
         _openChatId.value = null
+        RelayEngineHolder.activeOpenChatId = null
     }
 
     fun onComposerTextChanged(text: String) {
@@ -753,13 +865,13 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     private fun sendLocalTypingImmediate(isTyping: Boolean) {
         localTypingActive = isTyping
         lastTypingSentMillis = System.currentTimeMillis()
-        p2pEngine.sendTyping(isTyping, "TYPING")
+        p2pEngine.sendTyping(isTyping, "TYPING", openChat.value?.peerId ?: "DIRECT")
     }
 
     fun setLocalRecording(isRecording: Boolean) {
         localTypingIdleJob?.cancel()
         localTypingActive = false
-        p2pEngine.sendTyping(isRecording, "RECORDING")
+        p2pEngine.sendTyping(isRecording, "RECORDING", openChat.value?.peerId ?: "DIRECT")
     }
 
     fun unlockChatWithPin(chat: ChatThreadEntity, pin: String): Boolean {
@@ -1103,7 +1215,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 mediaEngine.startCallMedia(
                     peerHost = host,
                     enableVideo = call.isVideo,
-                    localBindIp = p2pEngine.getLocalP2pIp(),
+                    localBindIp = p2pEngine.getLocalIpForPeer(call.peerId),
                     context = getApplication(),
                 )
             }

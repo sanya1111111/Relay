@@ -19,6 +19,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -68,6 +69,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.AppThemeMode
 import com.example.data.ChatPrefsStore
 import com.example.data.ConnectionRequestItem
 import com.example.p2p.RelayEngineHolder
@@ -101,7 +103,13 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
         setContent {
-            val isLightMode by viewModel.isLightMode.collectAsStateWithLifecycle()
+            val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
+            val systemDark = isSystemInDarkTheme()
+            val isLightMode = when (themeMode) {
+                AppThemeMode.SYSTEM -> !systemDark
+                AppThemeMode.LIGHT -> true
+                AppThemeMode.DARK -> false
+            }
             LaunchedEffect(isLightMode) {
                 enableEdgeToEdge(
                     statusBarStyle = if (isLightMode) {
@@ -117,7 +125,7 @@ class MainActivity : ComponentActivity() {
                 )
             }
             RelayTheme(isLightMode = isLightMode) {
-                RelayAppRoot(viewModel = viewModel, isLightMode = isLightMode)
+                RelayAppRoot(viewModel = viewModel, themeMode = themeMode)
             }
         }
     }
@@ -132,6 +140,9 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         RelayEngineHolder.isAppInForeground = true
         RelayMeshService.cancelActiveAlertsOnForeground(this)
+        if (viewModel.profile.value?.onboardingCompleted == true) {
+            viewModel.resumeServiceIfStopped()
+        }
     }
 
     override fun onStop() {
@@ -161,7 +172,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun RelayAppRoot(viewModel: RelayViewModel, isLightMode: Boolean) {
+private fun RelayAppRoot(viewModel: RelayViewModel, themeMode: AppThemeMode) {
     val profile by viewModel.profile.collectAsStateWithLifecycle()
     val chats by viewModel.chats.collectAsStateWithLifecycle()
     val gate by viewModel.environmentGate.collectAsStateWithLifecycle()
@@ -181,6 +192,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel, isLightMode: Boolean) {
     val transferProgress by viewModel.transferProgress.collectAsStateWithLifecycle()
     val blockedPeerKeys by viewModel.blockedPeerKeys.collectAsStateWithLifecycle()
     val chatWallpapers by viewModel.chatWallpapers.collectAsStateWithLifecycle()
+    val wallpaperBlurs by viewModel.wallpaperBlurs.collectAsStateWithLifecycle()
     val quickLikeEmojis by viewModel.quickLikeEmojis.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -223,7 +235,9 @@ private fun RelayAppRoot(viewModel: RelayViewModel, isLightMode: Boolean) {
     }
 
     LaunchedEffect(openChat?.chatId) {
-        openChat?.chatId?.let { RelayMeshService.cancelMessageNotification(context, it) }
+        val cid = openChat?.chatId
+        RelayEngineHolder.activeOpenChatId = cid
+        cid?.let { RelayMeshService.cancelMessageNotification(context, it) }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -257,6 +271,8 @@ private fun RelayAppRoot(viewModel: RelayViewModel, isLightMode: Boolean) {
                 val approvalStatus = remember(chat, connectionRequests) { viewModel.getChatApprovalStatus(chat) }
                 val peerBlocked = remember(chat, blockedPeerKeys) { viewModel.isChatBlocked(chat) }
                 val wallpaperUri = chatWallpapers[chat.chatId]
+                val wallpaperBlurDp = wallpaperBlurs[chat.chatId] ?: 0f
+                val peerTransport = remember(chat, p2pState) { viewModel.getChatTransport(chat) }
                 val quickLikeEmoji = quickLikeEmojis[chat.chatId] ?: ChatPrefsStore.DEFAULT_LIKE_EMOJI
                 val peerTyping = chat.peerId in typingPeerIds
                 val peerActivity = peerActivities[chat.peerId]
@@ -277,10 +293,13 @@ private fun RelayAppRoot(viewModel: RelayViewModel, isLightMode: Boolean) {
                     transferProgress = transferProgress,
                     approvalStatus = approvalStatus,
                     wallpaperUri = wallpaperUri,
+                    wallpaperBlurDp = wallpaperBlurDp,
+                    peerTransport = peerTransport,
                     quickLikeEmoji = quickLikeEmoji,
                     isPeerBlocked = peerBlocked,
                     onToggleBlock = { viewModel.toggleBlockChat(chat) },
                     onPickWallpaper = { uri -> viewModel.setChatWallpaper(chat.chatId, uri) },
+                    onWallpaperBlurChange = { blur -> viewModel.setChatWallpaperBlur(chat.chatId, blur) },
                     onClearWallpaper = { viewModel.clearChatWallpaper(chat.chatId) },
                     onSetQuickLikeEmoji = { emoji -> viewModel.setQuickLikeEmoji(chat.chatId, emoji) },
                     onAcceptRequest = { viewModel.acceptChatRequest(chat) },
@@ -296,7 +315,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel, isLightMode: Boolean) {
                     onComposerTextChanged = { viewModel.onComposerTextChanged(it) },
                     onRecordingChanged = { viewModel.setLocalRecording(it) },
                     onConnectPeer = { viewModel.connectToChatPeer(chat) },
-                    onDisconnectPeer = { viewModel.disconnectPeer() },
+                    onDisconnectPeer = { viewModel.disconnectPeer(chat.peerId) },
                     onBack = { viewModel.closeChat() },
                     onVerifyPin = { pin -> viewModel.unlockChatWithPin(chat, pin) },
                     onBiometricUnlocked = { viewModel.unlockChatBiometric(chat.chatId) },
@@ -369,7 +388,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel, isLightMode: Boolean) {
                                         typingPeerIds = typingPeerIds,
                                         peerActivities = peerActivities,
                                         blockedPeerKeys = blockedPeerKeys,
-                                        isLightMode = isLightMode,
+                                        themeMode = themeMode,
                                         localFingerprint = localFingerprint,
                                         viewModel = viewModel,
                                     )
@@ -437,7 +456,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel, isLightMode: Boolean) {
                                         typingPeerIds = typingPeerIds,
                                         peerActivities = peerActivities,
                                         blockedPeerKeys = blockedPeerKeys,
-                                        isLightMode = isLightMode,
+                                        themeMode = themeMode,
                                         localFingerprint = localFingerprint,
                                         viewModel = viewModel,
                                     )
@@ -474,7 +493,7 @@ private fun MainTabContent(
     typingPeerIds: Set<String>,
     peerActivities: Map<String, String>,
     blockedPeerKeys: Set<String>,
-    isLightMode: Boolean,
+    themeMode: AppThemeMode,
     localFingerprint: String,
     viewModel: RelayViewModel,
 ) {
@@ -499,8 +518,8 @@ private fun MainTabContent(
                 typingPeerIds = typingPeerIds,
                 peerActivities = peerActivities,
                 blockedPeerKeys = blockedPeerKeys,
-                isLightMode = isLightMode,
-                onToggleLightMode = { viewModel.toggleLightMode() },
+                themeMode = themeMode,
+                onCycleThemeMode = { viewModel.cycleThemeMode() },
                 onUpdateProfile = { name, bio, avatar, keep ->
                     viewModel.updateProfile(name, bio, avatar, keep)
                 },
@@ -535,8 +554,8 @@ private fun MainTabContent(
             MainTab.SETTINGS -> SettingsScreen(
                 profile = profile,
                 localFingerprint = localFingerprint,
-                isLightMode = isLightMode,
-                onToggleLightMode = { viewModel.toggleLightMode() },
+                themeMode = themeMode,
+                onCycleThemeMode = { viewModel.cycleThemeMode() },
                 onUpdateProfile = { name, bio, avatar, keep ->
                     viewModel.updateProfile(name, bio, avatar, keep)
                 },

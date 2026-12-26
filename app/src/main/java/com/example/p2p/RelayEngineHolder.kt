@@ -57,6 +57,12 @@ object RelayEngineHolder {
     var isAppInForeground: Boolean = false
 
     @Volatile
+    var activeOpenChatId: String? = null
+
+    @Volatile
+    var stoppedByUser: Boolean = false
+
+    @Volatile
     var isRequestsTabVisible: Boolean = false
 
     @Volatile

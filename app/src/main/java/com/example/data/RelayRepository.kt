@@ -176,8 +176,14 @@ class RelayRepository(
      */
     suspend fun handlePeerHandshake(handshake: PeerHandshake): String {
         val canonicalChatId = "peer_${handshake.nodeId}"
-        val realAddr = cleanDeviceAddress(handshake.deviceAddress)
-            .ifBlank { cleanDeviceAddress(p2pEngine.state.value.connectedDeviceAddress) }
+        val isLan = handshake.transport == "LAN"
+        val realAddr = if (isLan) {
+            ""
+        } else {
+            cleanDeviceAddress(handshake.deviceAddress)
+                .ifBlank { cleanDeviceAddress(p2pEngine.state.value.connectedDeviceAddress) }
+        }
+        val linkType = if (isLan) LinkType.LAN else LinkType.DIRECT
 
         val byCanonicalId = dao.getChatById(canonicalChatId)
         val byPeerId = dao.getChatByPeerId(handshake.nodeId)
@@ -189,7 +195,9 @@ class RelayRepository(
         val savedPeerAvatar = if (handshake.avatarBase64.isNotBlank()) {
             MediaHelper.savePeerAvatarFromBase64(context, handshake.nodeId, handshake.avatarBase64)
         } else null
-        val peerBio = handshake.bio.trim().ifBlank { "Direct Wi-Fi P2P • Connected" }
+        val peerBio = handshake.bio.trim().ifBlank {
+            if (isLan) "Same Wi-Fi • Connected" else "Direct Wi-Fi P2P • Connected"
+        }
 
         // Gather all existing rows referring to this same physical peer
         val matches = listOfNotNull(byCanonicalId, byPeerId, byAddress).distinctBy { it.chatId }
@@ -204,7 +212,7 @@ class RelayRepository(
                 themeId = "obsidian_slate",
                 lastMessagePreview = "Connected — encrypted link ready",
                 lastMessageTime = now,
-                linkType = LinkType.DIRECT,
+                linkType = linkType,
                 hopCount = 1,
                 safetyNumber = safety,
                 peerPublicKeyBase64 = handshake.publicKeyBase64,
@@ -214,7 +222,7 @@ class RelayRepository(
             return canonicalChatId
         }
 
-        // Preserve metadata/messages from every matched row into canonicalChatId
+        // Preserve metadata/messages and Wi-Fi Direct MAC address seamlessly across LAN & Wi-Fi Direct!
         val base = byCanonicalId ?: matches.first()
         var merged = base.copy(
             chatId = canonicalChatId,
@@ -224,8 +232,8 @@ class RelayRepository(
             peerAvatarUri = savedPeerAvatar ?: base.peerAvatarUri,
             peerPublicKeyBase64 = handshake.publicKeyBase64.ifBlank { base.peerPublicKeyBase64 },
             safetyNumber = safety.ifBlank { base.safetyNumber },
-            deviceAddress = realAddr.ifBlank { cleanDeviceAddress(base.deviceAddress) },
-            linkType = LinkType.DIRECT,
+            deviceAddress = cleanDeviceAddress(base.deviceAddress).ifBlank { realAddr },
+            linkType = linkType,
             hopCount = 1,
         )
 
@@ -369,7 +377,7 @@ class RelayRepository(
             dao.updateMessageState(msgId, DeliveryState.SENDING)
         }
 
-        if (!p2pEngine.isSessionLive()) {
+        if (!p2pEngine.isSessionLive(chat.peerId)) {
             // Stay QUEUED (spinning!) until we reconnect with this peer
             dao.updateMessageState(msgId, DeliveryState.QUEUED)
             return true
@@ -396,10 +404,12 @@ class RelayRepository(
             timestampMillis = now,
         )
         val sent = p2pEngine.transmitPacket(packet)
-        dao.updateMessageState(
-            msgId,
-            if (sent) DeliveryState.SENT else DeliveryState.QUEUED,
-        )
+        if (sent) {
+            // Monotonic update prevents fast ACK/READ arriving before this write from downgrading!
+            dao.markMessageSentIfPending(msgId)
+        } else {
+            dao.updateMessageState(msgId, DeliveryState.QUEUED)
+        }
         return sent
     }
 
@@ -470,7 +480,7 @@ class RelayRepository(
             dao.updateChatPreview(chatId, preview, now, 0)
         }
 
-        if (!p2pEngine.isSessionLive()) {
+        if (!p2pEngine.isSessionLive(chat.peerId)) {
             // Keep QUEUED (spinning!) until connected to this peer — auto-sends on reconnect
             dao.updateMessageState(msgId, DeliveryState.QUEUED)
             return@withContext true
@@ -485,7 +495,7 @@ class RelayRepository(
         val effAlbumTot = if (albumId.isNotBlank()) albumTotal else (savedMeta?.albumTotal ?: 0)
 
         mediaSendMutex.withLock {
-            if (!p2pEngine.isSessionLive()) {
+            if (!p2pEngine.isSessionLive(chat.peerId)) {
                 dao.updateMessageState(msgId, DeliveryState.QUEUED)
                 return@withLock true
             }
@@ -642,7 +652,7 @@ class RelayRepository(
                             isComplete = true,
                         ),
                     )
-                    dao.updateMessageState(msgId, DeliveryState.DELIVERED)
+                    dao.markMessageDeliveredIfNotSeen(msgId)
                     ioScope.launch {
                         delay(900L)
                         RelayEngineHolder.clearTransferProgress(msgId)
@@ -663,10 +673,20 @@ class RelayRepository(
     }
 
     suspend fun flushPendingOutboxForPeer(peerId: String, deviceAddress: String) {
-        if (!p2pEngine.isSessionLive()) return
+        if (!p2pEngine.isSessionLive(peerId)) return
         val chat = dao.getChatByPeerId(peerId)
             ?: deviceAddress.takeIf { it.isNotBlank() && it != PLACEHOLDER_MAC }?.let { dao.getChatByDeviceAddress(it) }
             ?: return
+
+        // If user already read this chat while offline, sync READ receipt immediately on reconnect!
+        if (chat.unreadCount == 0) {
+            val maxIncoming = dao.getMaxIncomingTimestamp(chat.chatId) ?: 0L
+            if (maxIncoming > 0L) {
+                val targetId = if (chat.peerId.startsWith("node-")) chat.peerId else "DIRECT"
+                p2pEngine.sendReadReceipt(targetId, maxIncoming)
+            }
+        }
+
         val pending = dao.getPendingOutgoingMessages(chat.chatId)
         if (pending.isEmpty()) return
 
@@ -675,7 +695,7 @@ class RelayRepository(
         val localName = profile.displayName.ifBlank { "OF Chat User" }
 
         for (msg in pending) {
-            if (!p2pEngine.isSessionLive()) break
+            if (!p2pEngine.isSessionLive(peerId)) break
             val meta = metaStore.getMeta(msg.messageId)
             when (msg.type) {
                 MessageType.TEXT -> {
@@ -930,7 +950,9 @@ class RelayRepository(
                     else -> transfer.displayName
                 }
                 val existing = dao.getChatById(transfer.chatId)
-                val unread = (existing?.unreadCount ?: 0) + 1
+                val viewingThisChat = RelayEngineHolder.isAppInForeground &&
+                    RelayEngineHolder.activeOpenChatId == transfer.chatId
+                val unread = if (viewingThisChat) 0 else (existing?.unreadCount ?: 0) + 1
                 dao.updateChatPreview(transfer.chatId, displayText, transfer.timestampMillis, unread)
 
                 RelayEngineHolder.updateTransferProgress(
@@ -945,6 +967,9 @@ class RelayRepository(
                 )
                 // Send ACK ONLY after the full file is flushed & verified on disk!
                 p2pEngine.sendAck(transferId, transfer.senderId)
+                if (viewingThisChat) {
+                    p2pEngine.sendReadReceipt(transfer.senderId, transfer.timestampMillis)
+                }
 
                 ioScope.launch {
                     delay(900L)
@@ -989,12 +1014,28 @@ class RelayRepository(
     }
 
     suspend fun markMessageDelivered(messageId: String) {
-        dao.updateMessageState(messageId, DeliveryState.DELIVERED)
+        dao.markMessageDeliveredIfNotSeen(messageId)
         val cur = RelayEngineHolder.transferProgress.value[messageId]
         if (cur != null) {
             RelayEngineHolder.updateTransferProgress(
                 cur.copy(bytesTransferred = cur.totalBytes, percent = 100, isComplete = true),
             )
+        }
+    }
+
+    suspend fun handleIncomingReadReceipt(senderId: String, upToTimestampMillis: Long) {
+        if (senderId.isBlank() || upToTimestampMillis <= 0L) return
+        val chat = dao.getChatByPeerId(senderId) ?: return
+        dao.markMessagesSeenUpTo(chat.chatId, upToTimestampMillis)
+    }
+
+    suspend fun markChatReadAndNotifyPeer(chatId: String) {
+        dao.clearUnread(chatId)
+        val chat = dao.getChatById(chatId) ?: return
+        val maxIncoming = dao.getMaxIncomingTimestamp(chatId) ?: 0L
+        if (maxIncoming > 0L && p2pEngine.isSessionLive(chat.peerId)) {
+            val targetId = if (chat.peerId.startsWith("node-")) chat.peerId else "DIRECT"
+            p2pEngine.sendReadReceipt(targetId, maxIncoming)
         }
     }
 
@@ -1057,8 +1098,9 @@ class RelayRepository(
                     else -> "chat_files"
                 }
                 val dir = File(context.filesDir, folder).apply { mkdirs() }
-                val safe = packet.mediaName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                val file = File(dir, "rx_${packet.packetId.take(6)}_$safe")
+                val cleanName = MediaHelper.sanitizeOriginalFileName(packet.mediaName, "attachment")
+                val rxDir = File(dir, packet.packetId.take(12)).apply { mkdirs() }
+                val file = File(rxDir, cleanName)
                 file.writeBytes(bytes)
                 savedMediaUri = Uri.fromFile(file).toString()
             }
@@ -1078,7 +1120,8 @@ class RelayRepository(
         }
 
         val existing = dao.getChatById(chatId)
-        val unread = (existing?.unreadCount ?: 0) + 1
+        val viewingThisChat = RelayEngineHolder.isAppInForeground && RelayEngineHolder.activeOpenChatId == chatId
+        val unread = if (viewingThisChat) 0 else (existing?.unreadCount ?: 0) + 1
         dao.upsertMessage(
             MessageEntity(
                 messageId = packet.packetId,
@@ -1093,7 +1136,7 @@ class RelayRepository(
                 audioDurationSec = packet.audioDurationSec,
                 isJumboEmoji = analysis.isJumbo,
                 hopCount = 1,
-                relayPath = "direct P2P",
+                relayPath = if (p2pEngine.getPeerTransport(packet.senderId) == "LAN") "same Wi-Fi" else "direct P2P",
                 encryptedPreview = "gcm:${packet.ciphertextBase64.take(14)}…",
                 deliveryState = DeliveryState.DELIVERED,
                 timestampMillis = packet.timestampMillis,
@@ -1109,6 +1152,9 @@ class RelayRepository(
             albumTotal = packet.albumTotal,
         )
         dao.updateChatPreview(chatId, displayText, packet.timestampMillis, unread)
+        if (viewingThisChat) {
+            p2pEngine.sendReadReceipt(packet.senderId, packet.timestampMillis)
+        }
 
         return IncomingMessageInfo(
             chatId = chatId,

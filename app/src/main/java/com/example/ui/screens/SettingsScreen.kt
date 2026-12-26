@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.rounded.BrightnessAuto
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Download
@@ -51,6 +52,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.data.AppThemeMode
 import com.example.data.prefs.LocalProfile
 import com.example.ui.components.GlassCard
 import com.example.ui.components.MonogramAvatar
@@ -71,8 +73,8 @@ import java.util.Locale
 fun SettingsScreen(
     profile: LocalProfile,
     localFingerprint: String,
-    isLightMode: Boolean = false,
-    onToggleLightMode: () -> Unit = {},
+    themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    onCycleThemeMode: () -> Unit = {},
     onUpdateProfile: (name: String, bio: String, pickedAvatar: Uri?, keepExisting: Boolean) -> Unit,
     onExportBackup: (Uri) -> Unit,
     onImportBackup: (Uri) -> Unit,
@@ -112,12 +114,17 @@ fun SettingsScreen(
                     modifier = Modifier.weight(1f),
                 )
                 IconButton(
-                    onClick = onToggleLightMode,
+                    onClick = onCycleThemeMode,
                     modifier = Modifier.testTag("settings_theme_toggle_button"),
                 ) {
+                    val (icon, desc) = when (themeMode) {
+                        AppThemeMode.SYSTEM -> Icons.Rounded.BrightnessAuto to "Theme: System default (tap for Light)"
+                        AppThemeMode.LIGHT -> Icons.Rounded.LightMode to "Theme: Light (tap for Dark)"
+                        AppThemeMode.DARK -> Icons.Rounded.DarkMode to "Theme: Dark (tap for System)"
+                    }
                     Icon(
-                        imageVector = if (isLightMode) Icons.Rounded.DarkMode else Icons.Rounded.LightMode,
-                        contentDescription = if (isLightMode) "Switch to Dark mode" else "Switch to Light mode",
+                        imageVector = icon,
+                        contentDescription = desc,
                         tint = AccentIce,
                     )
                 }
@@ -346,14 +353,14 @@ fun SettingsScreen(
 private fun UserGuideDialog(onDismiss: () -> Unit) {
     val sections = remember {
         listOf(
-            "1. Connect Offline" to "Turn on Wi-Fi, Location Services, and allow Nearby Wi-Fi permission. Tap any nearby phone to send a Wi-Fi Direct invite — once you tap Allow on the system popup, both phones connect and unlock chat automatically.",
-            "2. Messaging, Reactions & Replies" to "Type messages, send 1–5 emojis as Jumbo Emojis, swipe right on incoming or left on outgoing messages to reply, and long-press any message to preview it, react with emojis (+ for full picker), Reply, Copy, or Forward.",
+            "1. Connect Offline or Same Wi-Fi" to "Use Wi-Fi Direct anywhere with zero router, OR connect to the same Wi-Fi router and OF Chat will automatically detect other users there as \"Same Wi-Fi\" — same chat profile and full features work across both modes.",
+            "2. Messaging, Reactions & Replies" to "Type messages, send 1–5 emojis as Jumbo Emojis, swipe right on incoming or left on outgoing messages to reply, and long-press any message to react (+ for full picker), Reply, Copy, or Forward. Single tick = Sent, double grey tick = Delivered, double blue tick = Seen.",
             "3. Quick Like & Voice Notes" to "Tap the Mic icon to record and stop voice notes. Tap the emoji button on the far right to send a quick reaction instantly, or long-press it to customize the emoji per chat.",
             "4. Original Files, Photos & Save Once" to "Send multiple photos, videos, or files together — original filenames are preserved. Tap any photo to swipe left/right through all chat photos. Each photo or file can only be saved once to prevent duplicates.",
-            "5. Audio & Video Calls" to "Tap the Phone or Video button inside an active chat. When minimized, incoming calls ring with green Accept and red Decline buttons. Opening the app automatically clears active notifications.",
-            "6. Themes, Wallpapers & Dark/Light Mode" to "Tap the Sun/Moon icon at the top-right to switch Dark and Light mode anytime. Inside a chat, tap + → Theme to change color themes or pick a custom photo wallpaper (zooms cleanly without stretching).",
-            "7. Chat Lock, Block & Profile Sync" to "Long-press a chat on Home to Lock (PIN / Biometric), Block, or Delete it. Blocking disconnects the peer and deletes the Wi-Fi Direct group. If they send a new invite and you allow the system popup, they unblock automatically. Your name, bio, and profile photo sync automatically to connected peers.",
-            "8. Background Keep-Alive & Inline Reply" to "OF Chat keeps your direct socket alive when minimized. Reply straight from background message notifications without reopening the app.",
+            "5. Audio & Video Calls" to "Tap the Phone or Video button inside an active chat. Calls work over both Wi-Fi Direct and Same Wi-Fi router. Opening the app automatically clears active notifications.",
+            "6. Themes, Wallpaper Blur & System Mode" to "App follows your phone's System theme by default. Tap the top-right theme button to cycle System → Light → Dark. Inside a chat, tap + → Theme to pick a wallpaper photo and adjust the Background Blur slider.",
+            "7. Chat Lock, Block & Profile Sync" to "Long-press a chat on Home to Lock (PIN / Biometric), Block, or Delete it. Blocking disconnects the peer immediately. If a blocked person sends a new request, they stay blocked until YOU explicitly tap Accept.",
+            "8. Background Keep-Alive & Disconnect" to "OF Chat keeps your links alive when minimized. Tap Disconnect in the notification to fully stop background activity and hide the notification until you reopen the app.",
             "9. Backup & Restore" to "Use Settings → Backup & Restore (JSON) to export or restore your local conversations and chat themes offline using Android's document picker.",
         )
     }

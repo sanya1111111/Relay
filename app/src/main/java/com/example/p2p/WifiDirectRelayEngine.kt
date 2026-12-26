@@ -52,6 +52,11 @@ data class DiscoveredPeer(
     val deviceName: String,
     val statusLabel: String,
     val isConnected: Boolean,
+    val isLan: Boolean = false,
+    val nodeId: String = "",
+    val lanHost: String = "",
+    val lanPort: Int = 0,
+    val publicKeyBase64: String = "",
 )
 
 @Immutable
@@ -63,6 +68,7 @@ data class PeerHandshake(
     val remoteIp: String,
     val bio: String = "",
     val avatarBase64: String = "",
+    val transport: String = "DIRECT",
 )
 
 @Immutable
@@ -83,6 +89,8 @@ data class P2pEngineState(
     val fallbackWarning: String? = null,
     val lastDisconnectReason: String? = null,
     val discoveredPeers: List<DiscoveredPeer> = emptyList(),
+    val lanPeers: List<DiscoveredPeer> = emptyList(),
+    val connectedPeerTransports: Map<String, String> = emptyMap(),
     val socketServerActive: Boolean = false,
 )
 
@@ -129,6 +137,9 @@ class WifiDirectRelayEngine(private val context: Context) {
     private val _deliveredAcks = MutableSharedFlow<String>(extraBufferCapacity = 64)
     val deliveredAcks: SharedFlow<String> = _deliveredAcks.asSharedFlow()
 
+    private val _incomingReadReceipts = MutableSharedFlow<Pair<String, Long>>(extraBufferCapacity = 32)
+    val incomingReadReceipts: SharedFlow<Pair<String, Long>> = _incomingReadReceipts.asSharedFlow()
+
     private val _incomingTyping = MutableSharedFlow<Pair<String, Boolean>>(extraBufferCapacity = 16)
     val incomingTyping: SharedFlow<Pair<String, Boolean>> = _incomingTyping.asSharedFlow()
 
@@ -147,15 +158,21 @@ class WifiDirectRelayEngine(private val context: Context) {
 
     private val knownRemoteHosts = Collections.synchronizedSet(mutableSetOf<String>())
     private val peerIpByNodeId = ConcurrentHashMap<String, String>()
+    private val peerLanIpByNodeId = ConcurrentHashMap<String, String>()
+    private val lanSessionsByNodeId = ConcurrentHashMap<String, ActiveSession>()
+    private val lanHeartbeatJobs = ConcurrentHashMap<String, Job>()
+    private val allLanSessions = Collections.synchronizedSet(mutableSetOf<ActiveSession>())
 
     private class ActiveSession(
         val socket: Socket,
         val writer: BufferedWriter,
         val remoteHost: String,
+        val transport: String = "DIRECT",
     ) {
         val writeLock = Any()
         @Volatile var lastInboundMillis: Long = System.currentTimeMillis()
         @Volatile var closed: Boolean = false
+        @Volatile var peerNodeId: String? = null
         val helloSent = java.util.concurrent.atomic.AtomicBoolean(false)
 
         fun writePacket(packet: RelayPacket): Boolean {
@@ -182,6 +199,21 @@ class WifiDirectRelayEngine(private val context: Context) {
 
     @Volatile
     private var activeSession: ActiveSession? = null
+
+    private val lanEngine: LanMeshEngine by lazy {
+        LanMeshEngine(
+            context = appContext,
+            localNodeIdProvider = { localNodeId },
+            localNameProvider = { localDisplayName },
+            localPubKeyProvider = { localPublicKeyBase64 },
+            onPeersChanged = { peers ->
+                _state.value = _state.value.copy(lanPeers = peers)
+            },
+            onIncomingSocket = { socket, host ->
+                attachLanSession(socket, host, sendInitialHello = true, sendConnectRequestAfterHello = false)
+            },
+        )
+    }
 
     private var serverSocket: ServerSocket? = null
     private var serverJob: Job? = null
@@ -303,6 +335,7 @@ class WifiDirectRelayEngine(private val context: Context) {
         enableListenModeIfSupported()
         startContinuousScanning()
         requestConnectionInfo()
+        lanEngine.start()
     }
 
     @SuppressLint("MissingPermission")
@@ -335,9 +368,41 @@ class WifiDirectRelayEngine(private val context: Context) {
         return transmitPacket(packet)
     }
 
-    fun isSessionLive(): Boolean {
+    fun isSessionLive(peerId: String = ""): Boolean {
+        if (peerId.isNotBlank()) {
+            val st = _state.value
+            val p2pSess = activeSession
+            if (st.isConnected && p2pSess != null && !p2pSess.closed &&
+                (st.connectedPeerNodeId == peerId || st.connectedPeerNodeId.isNullOrBlank())
+            ) {
+                return true
+            }
+            val lanSess = lanSessionsByNodeId[peerId]
+            if (lanSess != null && !lanSess.closed) return true
+            return false
+        }
         val sess = activeSession
-        return _state.value.isConnected && sess != null && !sess.closed
+        if (_state.value.isConnected && sess != null && !sess.closed) return true
+        return lanSessionsByNodeId.values.any { !it.closed }
+    }
+
+    fun getPeerTransport(peerId: String): String? {
+        if (peerId.isBlank()) return null
+        val st = _state.value
+        val p2pSess = activeSession
+        if (st.isConnected && p2pSess != null && !p2pSess.closed && st.connectedPeerNodeId == peerId) {
+            return "DIRECT"
+        }
+        val lanSess = lanSessionsByNodeId[peerId]
+        if (lanSess != null && !lanSess.closed) return "LAN"
+        return null
+    }
+
+    fun getLocalIpForPeer(peerId: String?): String? {
+        if (!peerId.isNullOrBlank() && getPeerTransport(peerId) == "LAN") {
+            return lanEngine.getLocalLanIp()?.hostAddress
+        }
+        return findP2pLocalAddress()?.hostAddress ?: lanEngine.getLocalLanIp()?.hostAddress
     }
 
     suspend fun sendAck(packetId: String, recipientPeerId: String = "DIRECT"): Boolean {
@@ -354,18 +419,34 @@ class WifiDirectRelayEngine(private val context: Context) {
         return transmitPacket(ack)
     }
 
-    fun sendTyping(isTyping: Boolean, activityType: String = "TYPING") {
-        val session = activeSession ?: return
-        if (session.closed || !_state.value.isConnected) return
+    suspend fun sendReadReceipt(recipientPeerId: String, upToTimestampMillis: Long): Boolean {
+        if (upToTimestampMillis <= 0L) return false
+        val readPacket = RelayPacket(
+            packetId = "rd_${UUID.randomUUID().toString().take(8)}",
+            kind = PacketKind.READ,
+            senderId = localNodeId,
+            senderName = localDisplayName,
+            senderPublicKeyBase64 = localPublicKeyBase64,
+            recipientId = recipientPeerId,
+            timestampMillis = upToTimestampMillis,
+            hopCount = 1,
+            ttl = 1,
+        )
+        return transmitPacket(readPacket)
+    }
+
+    fun sendTyping(isTyping: Boolean, activityType: String = "TYPING", recipientPeerId: String = "DIRECT") {
+        val target = resolveSessionForRecipient(recipientPeerId) ?: return
+        if (target.closed) return
         scope.launch {
-            session.writePacket(
+            target.writePacket(
                 RelayPacket(
                     packetId = "act_${UUID.randomUUID().toString().take(6)}",
                     kind = PacketKind.TYPING,
                     senderId = localNodeId,
                     senderName = localDisplayName,
                     senderPublicKeyBase64 = localPublicKeyBase64,
-                    recipientId = "DIRECT",
+                    recipientId = recipientPeerId,
                     isTyping = isTyping,
                     activityType = activityType,
                     hopCount = 1,
@@ -406,9 +487,13 @@ class WifiDirectRelayEngine(private val context: Context) {
         if (publicKeyBase64.isNotBlank()) localPublicKeyBase64 = publicKeyBase64
         localBio = bio.trim()
         localAvatarBase64 = avatarBase64
+        val hello = buildHelloPacket()
         val session = activeSession
         if (session != null && !session.closed) {
-            scope.launch { session.writePacket(buildHelloPacket()) }
+            scope.launch { session.writePacket(hello) }
+        }
+        lanSessionsByNodeId.values.filter { !it.closed }.forEach { lanSess ->
+            scope.launch { lanSess.writePacket(hello) }
         }
     }
 
@@ -419,11 +504,24 @@ class WifiDirectRelayEngine(private val context: Context) {
     fun getLocalP2pIp(): String? = findP2pLocalAddress()?.hostAddress
 
     fun resolvePeerHost(peerNodeId: String?): String? {
+        if (!peerNodeId.isNullOrBlank()) {
+            val lanSess = lanSessionsByNodeId[peerNodeId]
+            if (lanSess != null && !lanSess.closed && lanSess.remoteHost.isNotBlank() &&
+                getPeerTransport(peerNodeId) == "LAN"
+            ) {
+                return lanSess.remoteHost
+            }
+            val p2pSess = activeSession
+            if (p2pSess != null && !p2pSess.closed && _state.value.connectedPeerNodeId == peerNodeId &&
+                p2pSess.remoteHost.isNotBlank()
+            ) {
+                return p2pSess.remoteHost
+            }
+            peerIpByNodeId[peerNodeId]?.let { return it }
+            peerLanIpByNodeId[peerNodeId]?.let { return it }
+        }
         activeSession?.let { sess ->
             if (!sess.closed && sess.remoteHost.isNotBlank()) return sess.remoteHost
-        }
-        if (!peerNodeId.isNullOrBlank()) {
-            peerIpByNodeId[peerNodeId]?.let { return it }
         }
         val selfIps = getLocalIpAddresses()
         val remote = knownRemoteHosts.firstOrNull { it !in selfIps }
@@ -433,6 +531,10 @@ class WifiDirectRelayEngine(private val context: Context) {
     }
 
     fun isPeerCurrentlyConnected(peerId: String, deviceAddress: String): Boolean {
+        if (peerId.isNotBlank()) {
+            val lanSess = lanSessionsByNodeId[peerId]
+            if (lanSess != null && !lanSess.closed) return true
+        }
         val st = _state.value
         val sess = activeSession
         if (!st.isConnected || sess == null || sess.closed) return false
@@ -447,6 +549,7 @@ class WifiDirectRelayEngine(private val context: Context) {
     }
 
     fun isPeerConnecting(peerId: String, deviceAddress: String): Boolean {
+        if (peerId.isNotBlank() && lanSessionsByNodeId[peerId]?.closed == false) return false
         val st = _state.value
         if (st.isConnected) return false
         if (!st.isConnecting && !st.groupFormed) return false
@@ -455,6 +558,167 @@ class WifiDirectRelayEngine(private val context: Context) {
         if (realAddr != null && targetAddr != null && realAddr.equals(targetAddr, ignoreCase = true)) return true
         if (peerId.isNotBlank() && st.connectedPeerNodeId == peerId) return true
         return st.isConnecting && targetAddr == null
+    }
+
+    fun connectToLanPeer(peer: DiscoveredPeer) {
+        if (peer.lanHost.isBlank()) return
+        if (!scope.isActive) {
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        }
+        initiatedConnectByUs.set(true)
+        scope.launch {
+            val existing = if (peer.nodeId.isNotBlank()) lanSessionsByNodeId[peer.nodeId] else null
+            if (existing != null && !existing.closed) {
+                existing.writePacket(
+                    RelayPacket(
+                        packetId = "req_${UUID.randomUUID().toString().take(8)}",
+                        kind = PacketKind.CONNECT_REQUEST,
+                        senderId = localNodeId,
+                        senderName = localDisplayName,
+                        senderPublicKeyBase64 = localPublicKeyBase64,
+                        senderDeviceAddress = localDeviceAddress,
+                        recipientId = peer.nodeId.ifBlank { "DIRECT" },
+                        hopCount = 1,
+                        ttl = 1,
+                    ),
+                )
+                return@launch
+            }
+            val sock = lanEngine.openLanSocket(peer.lanHost, peer.lanPort)
+            if (sock != null) {
+                attachLanSession(
+                    socket = sock,
+                    remoteHost = peer.lanHost,
+                    sendInitialHello = true,
+                    sendConnectRequestAfterHello = true,
+                )
+            }
+        }
+    }
+
+    fun disconnectLanPeer(peerId: String) {
+        lanHeartbeatJobs.remove(peerId)?.cancel()
+        val old = lanSessionsByNodeId.remove(peerId)
+        peerLanIpByNodeId.remove(peerId)
+        if (old != null) {
+            allLanSessions.remove(old)
+            old.closeQuietly()
+        }
+        refreshTransportMap()
+    }
+
+    private fun refreshTransportMap() {
+        val map = LinkedHashMap<String, String>()
+        lanSessionsByNodeId.forEach { (pid, sess) ->
+            if (!sess.closed) map[pid] = "LAN"
+        }
+        val st = _state.value
+        val p2pSess = activeSession
+        val p2pPeer = st.connectedPeerNodeId
+        if (st.isConnected && p2pSess != null && !p2pSess.closed && !p2pPeer.isNullOrBlank()) {
+            map[p2pPeer] = "DIRECT"
+        }
+        _state.value = _state.value.copy(connectedPeerTransports = map)
+    }
+
+    private fun resolveSessionForRecipient(recipientId: String): ActiveSession? {
+        if (recipientId.isNotBlank() && recipientId != "DIRECT") {
+            val p2pSess = activeSession
+            if (_state.value.isConnected && p2pSess != null && !p2pSess.closed &&
+                _state.value.connectedPeerNodeId == recipientId
+            ) {
+                return p2pSess
+            }
+            val lanSess = lanSessionsByNodeId[recipientId]
+            if (lanSess != null && !lanSess.closed) return lanSess
+        }
+        val p2pSess = activeSession
+        if (_state.value.isConnected && p2pSess != null && !p2pSess.closed) return p2pSess
+        return lanSessionsByNodeId.values.firstOrNull { !it.closed }
+    }
+
+    private fun attachLanSession(
+        socket: Socket,
+        remoteHost: String,
+        sendInitialHello: Boolean,
+        sendConnectRequestAfterHello: Boolean,
+    ) {
+        val writer = runCatching {
+            socket.tcpNoDelay = true
+            socket.keepAlive = true
+            socket.soTimeout = 12_000
+            BufferedWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8))
+        }.getOrNull() ?: run {
+            runCatching { socket.close() }
+            return
+        }
+
+        val session = ActiveSession(socket, writer, remoteHost, transport = "LAN")
+        allLanSessions.add(session)
+
+        scope.launch {
+            try {
+                if (sendInitialHello && session.helloSent.compareAndSet(false, true)) {
+                    session.writePacket(buildHelloPacket())
+                    if (sendConnectRequestAfterHello) {
+                        session.writePacket(
+                            RelayPacket(
+                                packetId = "req_${UUID.randomUUID().toString().take(8)}",
+                                kind = PacketKind.CONNECT_REQUEST,
+                                senderId = localNodeId,
+                                senderName = localDisplayName,
+                                senderPublicKeyBase64 = localPublicKeyBase64,
+                                senderDeviceAddress = localDeviceAddress,
+                                recipientId = "DIRECT",
+                                hopCount = 1,
+                                ttl = 1,
+                            ),
+                        )
+                    }
+                }
+                val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+                while (isActive && !session.closed && !socket.isClosed) {
+                    val line = reader.readLine() ?: break
+                    session.lastInboundMillis = System.currentTimeMillis()
+                    val packet = RelayPacket.fromJsonLine(line) ?: continue
+                    if (packet.senderId == localNodeId) continue
+                    handleIncomingPacketOnSession(session, packet)
+                }
+            } catch (_: Throwable) {
+                // LAN peer disconnected
+            } finally {
+                session.closeQuietly()
+                allLanSessions.remove(session)
+                val pid = session.peerNodeId
+                if (!pid.isNullOrBlank()) {
+                    lanHeartbeatJobs.remove(pid)?.cancel()
+                    if (lanSessionsByNodeId[pid] === session) {
+                        lanSessionsByNodeId.remove(pid)
+                        peerLanIpByNodeId.remove(pid)
+                    }
+                    refreshTransportMap()
+                }
+            }
+        }
+    }
+
+    private fun startLanHeartbeat(peerId: String, session: ActiveSession) {
+        lanHeartbeatJobs.remove(peerId)?.cancel()
+        lanHeartbeatJobs[peerId] = scope.launch {
+            while (isActive && lanSessionsByNodeId[peerId] === session && !session.closed) {
+                delay(3_000L)
+                if (lanSessionsByNodeId[peerId] !== session || session.closed) break
+                val silenceMs = System.currentTimeMillis() - session.lastInboundMillis
+                if (silenceMs > 11_000L) {
+                    session.closeQuietly()
+                    break
+                }
+                if (!session.writePacket(buildControlPacket(PacketKind.PING))) {
+                    session.closeQuietly()
+                    break
+                }
+            }
+        }
     }
 
     fun startContinuousScanning() {
@@ -495,6 +759,13 @@ class WifiDirectRelayEngine(private val context: Context) {
         serverJob?.cancel()
         serverJob = null
         closeActiveSession("Stopped.")
+        lanHeartbeatJobs.values.forEach { it.cancel() }
+        lanHeartbeatJobs.clear()
+        allLanSessions.toList().forEach { it.closeQuietly() }
+        allLanSessions.clear()
+        lanSessionsByNodeId.clear()
+        peerLanIpByNodeId.clear()
+        lanEngine.stop()
         if (receiverRegistered) {
             runCatching { appContext.unregisterReceiver(receiver) }
             receiverRegistered = false
@@ -505,6 +776,8 @@ class WifiDirectRelayEngine(private val context: Context) {
             socketServerActive = false,
             isDiscovering = false,
             continuousScanActive = false,
+            connectedPeerTransports = emptyMap(),
+            lanPeers = emptyList(),
         )
         scope.cancel()
     }
@@ -964,6 +1237,7 @@ class WifiDirectRelayEngine(private val context: Context) {
             lastDisconnectReason = reason,
             statusMessage = reason,
         )
+        refreshTransportMap()
     }
 
     private fun closeActiveSession(reason: String) {
@@ -1089,6 +1363,7 @@ class WifiDirectRelayEngine(private val context: Context) {
                             "Disconnected."
                         },
                     )
+                    refreshTransportMap()
                     // Check OS group state immediately
                     requestConnectionInfo()
                     // If OS group is still alive on client side, auto-reopen TCP socket cleanly
@@ -1128,9 +1403,15 @@ class WifiDirectRelayEngine(private val context: Context) {
     private suspend fun handleIncomingPacketOnSession(session: ActiveSession, packet: RelayPacket) {
         val remoteHost = session.remoteHost
         if (remoteHost.isNotBlank()) {
-            knownRemoteHosts.add(remoteHost)
-            if (packet.senderId.isNotBlank()) {
-                peerIpByNodeId[packet.senderId] = remoteHost
+            if (session.transport == "LAN") {
+                if (packet.senderId.isNotBlank()) {
+                    peerLanIpByNodeId[packet.senderId] = remoteHost
+                }
+            } else {
+                knownRemoteHosts.add(remoteHost)
+                if (packet.senderId.isNotBlank()) {
+                    peerIpByNodeId[packet.senderId] = remoteHost
+                }
             }
         }
 
@@ -1141,42 +1422,62 @@ class WifiDirectRelayEngine(private val context: Context) {
             }
 
             PacketKind.PONG -> {
-                if (!_state.value.isConnected && _state.value.connectedPeerNodeId != null) {
+                if (session.transport != "LAN" && !_state.value.isConnected && _state.value.connectedPeerNodeId != null) {
                     _state.value = _state.value.copy(
                         isConnected = true,
                         isConnecting = false,
                         groupFormed = true,
                         lastDisconnectReason = null,
                     )
+                    refreshTransportMap()
                 }
                 return
             }
 
             PacketKind.HELLO -> {
-                connectingTimeoutJob?.cancel()
-                val realAddr = cleanMac(packet.senderDeviceAddress) ?: cleanMac(_state.value.connectedDeviceAddress)
-                val peerName = packet.senderName.ifBlank { _state.value.connectedPeerName ?: "OF Chat Peer" }
-                _state.value = _state.value.copy(
-                    groupFormed = true,
-                    isConnecting = false,
-                    isConnected = true,
-                    connectedPeerNodeId = packet.senderId,
-                    connectedPeerName = peerName,
-                    connectedDeviceAddress = realAddr ?: _state.value.connectedDeviceAddress,
-                    connectedPeerSummary = peerName,
-                    lastDisconnectReason = null,
-                    fallbackWarning = null,
-                    statusMessage = "Connected to $peerName",
-                )
+                val peerName = packet.senderName.ifBlank {
+                    if (session.transport == "LAN") "Same Wi-Fi Peer" else _state.value.connectedPeerName ?: "OF Chat Peer"
+                }
+                val realAddr = if (session.transport == "LAN") {
+                    ""
+                } else {
+                    cleanMac(packet.senderDeviceAddress) ?: cleanMac(_state.value.connectedDeviceAddress).orEmpty()
+                }
+
+                if (session.transport == "LAN") {
+                    session.peerNodeId = packet.senderId
+                    val prev = lanSessionsByNodeId.put(packet.senderId, session)
+                    if (prev != null && prev !== session) prev.closeQuietly()
+                    startLanHeartbeat(packet.senderId, session)
+                    refreshTransportMap()
+                } else {
+                    connectingTimeoutJob?.cancel()
+                    session.peerNodeId = packet.senderId
+                    _state.value = _state.value.copy(
+                        groupFormed = true,
+                        isConnecting = false,
+                        isConnected = true,
+                        connectedPeerNodeId = packet.senderId,
+                        connectedPeerName = peerName,
+                        connectedDeviceAddress = realAddr.ifBlank { _state.value.connectedDeviceAddress },
+                        connectedPeerSummary = peerName,
+                        lastDisconnectReason = null,
+                        fallbackWarning = null,
+                        statusMessage = "Connected to $peerName",
+                    )
+                    refreshTransportMap()
+                }
+
                 _peerHandshakes.tryEmit(
                     PeerHandshake(
                         nodeId = packet.senderId,
                         displayName = peerName,
                         publicKeyBase64 = packet.senderPublicKeyBase64,
-                        deviceAddress = realAddr.orEmpty(),
+                        deviceAddress = realAddr,
                         remoteIp = remoteHost,
                         bio = packet.senderBio,
                         avatarBase64 = packet.senderAvatarBase64,
+                        transport = session.transport,
                     ),
                 )
                 if (session.helloSent.compareAndSet(false, true)) {
@@ -1199,6 +1500,11 @@ class WifiDirectRelayEngine(private val context: Context) {
 
             PacketKind.ACK -> {
                 _deliveredAcks.tryEmit(packet.packetId)
+                return
+            }
+
+            PacketKind.READ -> {
+                _incomingReadReceipts.tryEmit(Pair(packet.senderId, packet.timestampMillis))
                 return
             }
 
@@ -1249,6 +1555,7 @@ class WifiDirectRelayEngine(private val context: Context) {
 
     suspend fun transmitPacket(packet: RelayPacket): Boolean = withContext(Dispatchers.IO) {
         if (packet.kind != PacketKind.ACK &&
+            packet.kind != PacketKind.READ &&
             packet.kind != PacketKind.HELLO &&
             packet.kind != PacketKind.PING &&
             packet.kind != PacketKind.PONG &&
@@ -1259,12 +1566,16 @@ class WifiDirectRelayEngine(private val context: Context) {
             synchronized(seenPackets) { seenPackets.add(packet.packetId) }
         }
 
-        // Fast path: write straight onto the live full-duplex persistent session
-        val live = activeSession
+        // Fast path: route directly to the target peer's active Wi-Fi Direct OR Same-Wi-Fi LAN session
+        val live = resolveSessionForRecipient(packet.recipientId)
         if (live != null && !live.closed) {
             if (live.writePacket(packet)) return@withContext true
             live.closeQuietly()
-            if (activeSession === live) {
+            if (live.transport == "LAN") {
+                live.peerNodeId?.let { lanSessionsByNodeId.remove(it, live) }
+                allLanSessions.remove(live)
+                refreshTransportMap()
+            } else if (activeSession === live) {
                 activeSession = null
                 _state.value = _state.value.copy(
                     isConnected = false,
@@ -1272,6 +1583,7 @@ class WifiDirectRelayEngine(private val context: Context) {
                     lastDisconnectReason = "Disconnected",
                     statusMessage = "Disconnected — tap Reconnect.",
                 )
+                refreshTransportMap()
             }
         }
 

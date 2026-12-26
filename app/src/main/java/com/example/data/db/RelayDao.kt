@@ -79,6 +79,21 @@ interface RelayDao {
     @Query("UPDATE messages SET deliveryState = :state WHERE messageId = :messageId")
     suspend fun updateMessageState(messageId: String, state: String)
 
+    @Query("UPDATE messages SET deliveryState = 'SENT' WHERE messageId = :messageId AND deliveryState IN ('QUEUED', 'SENDING')")
+    suspend fun markMessageSentIfPending(messageId: String)
+
+    @Query("UPDATE messages SET deliveryState = 'DELIVERED' WHERE messageId = :messageId AND deliveryState IN ('QUEUED', 'SENDING', 'SENT', 'RELAYED')")
+    suspend fun markMessageDeliveredIfNotSeen(messageId: String)
+
+    @Query("UPDATE messages SET deliveryState = 'SEEN' WHERE messageId = :messageId AND isOutgoing = 1")
+    suspend fun markMessageSeen(messageId: String)
+
+    @Query("UPDATE messages SET deliveryState = 'SEEN' WHERE chatId = :chatId AND isOutgoing = 1 AND timestampMillis <= :upToTimestamp AND deliveryState IN ('QUEUED', 'SENDING', 'SENT', 'RELAYED', 'DELIVERED')")
+    suspend fun markMessagesSeenUpTo(chatId: String, upToTimestamp: Long)
+
+    @Query("SELECT MAX(timestampMillis) FROM messages WHERE chatId = :chatId AND isOutgoing = 0")
+    suspend fun getMaxIncomingTimestamp(chatId: String): Long?
+
     @Query("UPDATE messages SET mediaUri = :mediaUri, mediaSizeBytes = :sizeBytes, deliveryState = :state WHERE messageId = :messageId")
     suspend fun updateMessageMediaCompleted(messageId: String, mediaUri: String, sizeBytes: Long, state: String)
 

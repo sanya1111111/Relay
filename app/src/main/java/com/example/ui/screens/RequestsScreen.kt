@@ -131,13 +131,24 @@ fun RequestsScreen(
         derivedStateOf { requests.filter { it.status != RequestStatus.PENDING_INCOMING } }
     }
 
-    val availablePeers by remember(p2pState.discoveredPeers, p2pState.connectedDeviceAddress) {
+    val availablePeers by remember(
+        p2pState.discoveredPeers,
+        p2pState.lanPeers,
+        p2pState.connectedDeviceAddress,
+        p2pState.connectedPeerTransports,
+    ) {
         derivedStateOf {
             val connAddr = p2pState.connectedDeviceAddress
                 ?.takeIf { it.isNotBlank() && it != "02:00:00:00:00:00" }
-            p2pState.discoveredPeers.filter { peer ->
-                !peer.isConnected && (connAddr == null || !peer.deviceAddress.equals(connAddr, ignoreCase = true))
+            val lan = p2pState.lanPeers.filter { peer ->
+                peer.nodeId.isBlank() || !p2pState.connectedPeerTransports.containsKey(peer.nodeId)
             }
+            val direct = p2pState.discoveredPeers.filter { peer ->
+                !peer.isConnected &&
+                    (connAddr == null || !peer.deviceAddress.equals(connAddr, ignoreCase = true)) &&
+                    lan.none { it.deviceName.equals(peer.deviceName, ignoreCase = true) }
+            }
+            lan + direct
         }
     }
 
@@ -390,13 +401,13 @@ fun RequestsScreen(
                         )
                     }
 
-                    if (p2pState.isConnected || p2pState.isConnecting || p2pState.groupFormed) {
+                    if (p2pState.isConnected || p2pState.isConnecting || p2pState.groupFormed || p2pState.connectedPeerTransports.isNotEmpty()) {
                         TextButton(
                             onClick = onDisconnect,
                             modifier = Modifier.testTag("requests_disconnect_button"),
                         ) {
                             Text(
-                                text = if (p2pState.isConnecting && !p2pState.isConnected) "Cancel" else "Disconnect",
+                                text = if (p2pState.isConnecting && !p2pState.isConnected && p2pState.connectedPeerTransports.isEmpty()) "Cancel" else "Disconnect",
                                 color = StatusWarning,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -428,15 +439,18 @@ fun RequestsScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Spacer(modifier = Modifier.height(3.dp))
-                            StatusPill(label = peer.statusLabel.uppercase(), tint = AccentIce)
+                            StatusPill(
+                                label = if (peer.isLan) "SAME WI-FI • ROUTER" else peer.statusLabel.uppercase(),
+                                tint = if (peer.isLan) StatusReady else AccentIce,
+                            )
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         Button(
                             onClick = { onSendRequestToPeer(peer) },
-                            enabled = gate.isReadyForDiscovery,
+                            enabled = peer.isLan || gate.isReadyForDiscovery,
                             shape = RoundedCornerShape(14.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = AccentIce,
+                                containerColor = if (peer.isLan) StatusReady else AccentIce,
                                 contentColor = ObsidianBg,
                             ),
                             modifier = Modifier.testTag("send_request_btn_${peer.deviceAddress}"),

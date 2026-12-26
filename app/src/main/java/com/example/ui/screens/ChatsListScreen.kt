@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.BrightnessAuto
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -79,6 +80,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.heightIn
 import com.example.ui.theme.GlassSurface
 import com.example.R
+import com.example.data.AppThemeMode
 import com.example.data.ConnectionRequestItem
 import com.example.data.RelayRepository
 import com.example.data.RequestStatus
@@ -120,8 +122,8 @@ fun ChatsListScreen(
     peerActivities: Map<String, String> = emptyMap(),
     blockedPeerKeys: Set<String> = emptySet(),
     connectionRequests: List<ConnectionRequestItem> = emptyList(),
-    isLightMode: Boolean = false,
-    onToggleLightMode: () -> Unit = {},
+    themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    onCycleThemeMode: () -> Unit = {},
     onUpdateProfile: (name: String, bio: String, pickedAvatar: android.net.Uri?, keepExisting: Boolean) -> Unit = { _, _, _, _ -> },
     onToggleBlockChat: (ChatThreadEntity) -> Unit = {},
     onEnableLockChat: (chatId: String, pin: String, biometric: Boolean) -> Unit = { _, _, _ -> },
@@ -164,9 +166,16 @@ fun ChatsListScreen(
         }
     }
 
-    // Nearby unconnected signals discovered in background that are NOT yet added as chats
-    val newNearbyPeers by remember(p2pState.discoveredPeers, p2pState.connectedDeviceAddress, chats) {
+    // Nearby unconnected signals discovered in background (Wi-Fi Direct + Same Wi-Fi LAN) NOT yet added as chats
+    val newNearbyPeers by remember(
+        p2pState.discoveredPeers,
+        p2pState.lanPeers,
+        p2pState.connectedDeviceAddress,
+        p2pState.connectedPeerTransports,
+        chats,
+    ) {
         derivedStateOf {
+            val existingPeerIds = chats.map { it.peerId }.filter { it.isNotBlank() }.toSet()
             val existingAddresses = chats
                 .map { it.deviceAddress }
                 .filter { it.isNotBlank() && it != RelayRepository.PLACEHOLDER_MAC }
@@ -176,13 +185,21 @@ fun ChatsListScreen(
             val connectedAddr = p2pState.connectedDeviceAddress
                 ?.takeIf { it.isNotBlank() && it != RelayRepository.PLACEHOLDER_MAC }
                 ?.lowercase()
-            p2pState.discoveredPeers.filter { peer ->
+
+            val lanCandidates = p2pState.lanPeers.filter { peer ->
+                val nid = peer.nodeId
+                (nid.isBlank() || (nid !in existingPeerIds && !p2pState.connectedPeerTransports.containsKey(nid))) &&
+                    peer.deviceName.lowercase() !in existingNames
+            }
+            val directCandidates = p2pState.discoveredPeers.filter { peer ->
                 val addr = peer.deviceAddress.lowercase()
                 !peer.isConnected &&
                     addr != connectedAddr &&
                     addr !in existingAddresses &&
-                    peer.deviceName.lowercase() !in existingNames
+                    peer.deviceName.lowercase() !in existingNames &&
+                    lanCandidates.none { it.deviceName.equals(peer.deviceName, ignoreCase = true) }
             }
+            lanCandidates + directCandidates
         }
     }
 
@@ -215,12 +232,17 @@ fun ChatsListScreen(
                     )
                 }
                 IconButton(
-                    onClick = onToggleLightMode,
+                    onClick = onCycleThemeMode,
                     modifier = Modifier.testTag("home_theme_toggle_button"),
                 ) {
+                    val (icon, desc) = when (themeMode) {
+                        AppThemeMode.SYSTEM -> Icons.Rounded.BrightnessAuto to "Theme: System default (tap for Light)"
+                        AppThemeMode.LIGHT -> Icons.Rounded.LightMode to "Theme: Light (tap for Dark)"
+                        AppThemeMode.DARK -> Icons.Rounded.DarkMode to "Theme: Dark (tap for System)"
+                    }
                     Icon(
-                        imageVector = if (isLightMode) Icons.Rounded.DarkMode else Icons.Rounded.LightMode,
-                        contentDescription = if (isLightMode) "Switch to Dark mode" else "Switch to Light mode",
+                        imageVector = icon,
+                        contentDescription = desc,
                         tint = AccentIce,
                     )
                 }
@@ -289,8 +311,10 @@ fun ChatsListScreen(
         } else {
             // Live scanning / connected status pill once environment gate passes!
             item(key = "live_status_pill") {
+                val lanCount = p2pState.connectedPeerTransports.values.count { it == "LAN" }
+                val anyConnected = p2pState.isConnected || lanCount > 0
                 val activeColor = when {
-                    p2pState.isConnected -> StatusReady
+                    anyConnected -> StatusReady
                     p2pState.isConnecting -> StatusWarning
                     else -> AccentIce
                 }
@@ -302,7 +326,7 @@ fun ChatsListScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (p2pState.isConnected) {
+                        if (anyConnected) {
                             Icon(
                                 imageVector = Icons.Rounded.CheckCircle,
                                 contentDescription = null,
@@ -319,12 +343,16 @@ fun ChatsListScreen(
                         Spacer(modifier = Modifier.width(10.dp))
                         Text(
                             text = when {
+                                p2pState.isConnected && lanCount > 0 ->
+                                    "Connected • ${p2pState.connectedPeerName ?: "Direct P2P"} + $lanCount Same Wi-Fi"
                                 p2pState.isConnected ->
                                     "Connected • ${p2pState.connectedPeerName ?: p2pState.connectedPeerSummary ?: "Direct P2P"}"
+                                lanCount > 0 ->
+                                    "Connected • $lanCount on Same Wi-Fi (Router)"
                                 p2pState.isConnecting ->
                                     p2pState.statusMessage
                                 else ->
-                                    "Scanning nearby phones in background…"
+                                    "Scanning nearby & Same Wi-Fi…"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = TextPrimary,
@@ -367,9 +395,9 @@ fun ChatsListScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "${peer.statusLabel} • Nearby Wi-Fi Direct",
+                                text = if (peer.isLan) "Same Wi-Fi • Router" else "${peer.statusLabel} • Nearby Wi-Fi Direct",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = StatusReady,
+                                color = if (peer.isLan) AccentIce else StatusReady,
                             )
                         }
                         Spacer(modifier = Modifier.width(8.dp))
@@ -468,6 +496,7 @@ fun ChatsListScreen(
         } else {
             items(items = filteredChats, key = { it.chatId }) { chat ->
                 val connected = isChatConnected(chat, p2pState)
+                val transport = p2pState.connectedPeerTransports[chat.peerId]
                 val connecting = !connected && isChatConnecting(chat, p2pState)
                 val approval = findApprovalStatus(chat, connectionRequests)
                 val activity = if (connected) peerActivities[chat.peerId] else null
@@ -476,6 +505,7 @@ fun ChatsListScreen(
                     chat = chat,
                     isConnected = connected,
                     isConnecting = connecting,
+                    transport = transport,
                     isTyping = connected && chat.peerId in typingPeerIds,
                     peerActivity = activity,
                     isBlocked = blocked,
@@ -777,6 +807,7 @@ private fun InlineGateRow(
 }
 
 private fun isChatConnected(chat: ChatThreadEntity, p2pState: P2pEngineState): Boolean {
+    if (chat.peerId.isNotBlank() && p2pState.connectedPeerTransports.containsKey(chat.peerId)) return true
     if (!p2pState.isConnected) return false
     if (chat.peerId.isNotBlank() && p2pState.connectedPeerNodeId == chat.peerId) return true
     val chatAddr = chat.deviceAddress.takeIf { it.isNotBlank() && it != RelayRepository.PLACEHOLDER_MAC }
@@ -785,6 +816,7 @@ private fun isChatConnected(chat: ChatThreadEntity, p2pState: P2pEngineState): B
 }
 
 private fun isChatConnecting(chat: ChatThreadEntity, p2pState: P2pEngineState): Boolean {
+    if (chat.peerId.isNotBlank() && p2pState.connectedPeerTransports.containsKey(chat.peerId)) return false
     if (p2pState.isConnected) return false
     if (!p2pState.isConnecting && !p2pState.groupFormed) return false
     if (chat.peerId.isNotBlank() && p2pState.connectedPeerNodeId == chat.peerId) return true
@@ -813,6 +845,7 @@ private fun ChatThreadCard(
     chat: ChatThreadEntity,
     isConnected: Boolean,
     isConnecting: Boolean,
+    transport: String? = null,
     isTyping: Boolean,
     peerActivity: String?,
     isBlocked: Boolean,
@@ -930,6 +963,8 @@ private fun ChatThreadCard(
                         approvalStatus == RequestStatus.REJECTED -> "REJECTED"
                         approvalStatus == RequestStatus.PENDING_INCOMING -> "REQUEST • ACCEPT/REJECT"
                         approvalStatus == RequestStatus.PENDING_OUTGOING -> "PENDING APPROVAL"
+                        isConnected && transport == "LAN" && approvalStatus == RequestStatus.ACCEPTED -> "CONNECTED • SAME WI-FI"
+                        isConnected && transport == "LAN" -> "SAME WI-FI • APPROVAL REQ"
                         isConnected && approvalStatus == RequestStatus.ACCEPTED -> "ACCEPTED • CONNECTED"
                         isConnected -> "CONNECTED • DIRECT"
                         isConnecting -> "CONNECTING…"

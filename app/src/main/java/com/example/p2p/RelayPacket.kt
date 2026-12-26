@@ -10,6 +10,7 @@ object PacketKind {
     const val TYPING = "TYPING"
     const val CHAT = "CHAT"
     const val ACK = "ACK"
+    const val READ = "READ"
     const val CALL_INVITE = "CALL_INVITE"
     const val CALL_ACCEPT = "CALL_ACCEPT"
     const val CALL_REJECT = "CALL_REJECT"

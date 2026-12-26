@@ -58,6 +58,13 @@ class RelayMeshService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Respect user tapping Disconnect in the notification — never silently restart in background!
+        if (intent == null && RelayEngineHolder.stoppedByUser) {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         when (intent?.action) {
             ACTION_DISCONNECT_AND_STOP -> {
                 disconnectAndShutdown()
@@ -87,6 +94,10 @@ class RelayMeshService : Service() {
             ACTION_REPLY_MESSAGE -> {
                 handleNotificationReplyAction(intent)
                 return START_STICKY
+            }
+
+            ACTION_START -> {
+                RelayEngineHolder.stoppedByUser = false
             }
         }
 
@@ -226,6 +237,8 @@ class RelayMeshService : Service() {
 
         serviceScope.launch {
             if (accepted) {
+                // Explicitly unblocks the peer ONLY when the blocker taps Accept!
+                RelayEngineHolder.getChatPrefsStore(applicationContext).unblock(senderId, senderAddr)
                 requestStore.markAccepted(
                     peerId = senderId,
                     peerName = senderName,
@@ -285,7 +298,9 @@ class RelayMeshService : Service() {
                 if (chatPrefs.isBlocked(packet.senderId, packet.senderDeviceAddress)) return@collect
                 if (!requestStore.isAccepted(packet.senderId, packet.senderDeviceAddress)) return@collect
                 val info = repository.handleIncomingPacket(packet)
-                if (!RelayEngineHolder.isAppInForeground) {
+                val viewingThisChat = RelayEngineHolder.isAppInForeground &&
+                    RelayEngineHolder.activeOpenChatId == info.chatId
+                if (!RelayEngineHolder.isAppInForeground && !viewingThisChat) {
                     showIncomingMessageNotification(info.chatId, info.senderName, info.previewText)
                 }
             }
@@ -319,41 +334,78 @@ class RelayMeshService : Service() {
 
         serviceScope.launch {
             engine.peerHandshakes.collect { handshake ->
-                // Ignore dying packets from a peer the user just blocked while the P2P group is tearing down
+                // Ignore dying packets from a peer the user just blocked while tearing down
                 if (RelayEngineHolder.isPeerInBlockCooldown(handshake.nodeId, handshake.deviceAddress)) {
                     return@collect
                 }
 
-                // If a previously blocked peer sent a new invite AND user allowed the OS Wi-Fi Direct popup,
-                // unblock them automatically and restore chat access.
-                if (chatPrefs.isBlocked(handshake.nodeId, handshake.deviceAddress)) {
-                    chatPrefs.unblock(handshake.nodeId, handshake.deviceAddress)
-                }
+                val peerName = handshake.displayName.ifBlank { "OF Chat Peer" }
+                val isBlocked = chatPrefs.isBlocked(handshake.nodeId, handshake.deviceAddress)
 
                 requestStore.migratePeerKey(
                     nodeId = handshake.nodeId,
-                    displayName = handshake.displayName,
+                    displayName = peerName,
                     deviceAddress = handshake.deviceAddress,
                     publicKeyBase64 = handshake.publicKeyBase64,
                 )
 
-                // Allowing the system Wi-Fi Direct popup approves the peer automatically — no second in-app Accept needed!
+                // Always keep profile photo & bio synced in Room (same row across LAN & Wi-Fi Direct!)
+                val chatId = repository.handlePeerHandshake(handshake)
+
+                if (isBlocked) {
+                    // NEVER auto-accept or auto-unblock a blocked peer!
+                    // Keep them blocked and require the blocker to explicitly tap Accept.
+                    val existingReq = requestStore.findForPeer(handshake.nodeId, handshake.deviceAddress)
+                    if (existingReq?.status != com.example.data.RequestStatus.PENDING_INCOMING) {
+                        requestStore.upsertIncomingRequest(
+                            peerId = handshake.nodeId,
+                            peerName = peerName,
+                            deviceAddress = handshake.deviceAddress,
+                            publicKeyBase64 = handshake.publicKeyBase64,
+                        )
+                    }
+                    showConnectionRequestNotification(
+                        RelayPacket(
+                            packetId = "blkreq_${handshake.nodeId}",
+                            kind = PacketKind.CONNECT_REQUEST,
+                            senderId = handshake.nodeId,
+                            senderName = peerName,
+                            senderPublicKeyBase64 = handshake.publicKeyBase64,
+                            senderDeviceAddress = handshake.deviceAddress,
+                            recipientId = "DIRECT",
+                        ),
+                    )
+                    return@collect
+                }
+
+                if (handshake.transport == "LAN") {
+                    // Over same-Wi-Fi router, already-accepted peers reconnect silently & flush outbox;
+                    // new/pending peers wait for explicit CONNECT_REQUEST Accept/Reject!
+                    if (requestStore.isAccepted(handshake.nodeId, handshake.deviceAddress)) {
+                        cancelRequestNotification(handshake.nodeId)
+                        serviceScope.launch {
+                            repository.flushPendingOutboxForPeer(handshake.nodeId, handshake.deviceAddress)
+                        }
+                    }
+                    return@collect
+                }
+
+                // For non-blocked Wi-Fi Direct peers, allowing the system Wi-Fi Direct popup approves automatically
                 cancelRequestNotification(handshake.nodeId)
                 requestStore.markAccepted(
                     peerId = handshake.nodeId,
-                    peerName = handshake.displayName.ifBlank { "OF Chat Peer" },
+                    peerName = peerName,
                     deviceAddress = handshake.deviceAddress,
                     publicKeyBase64 = handshake.publicKeyBase64,
                 )
                 engine.consumeConnectInitiatedByUs()
 
-                val chatId = repository.handlePeerHandshake(handshake)
                 serviceScope.launch {
                     repository.flushPendingOutboxForPeer(handshake.nodeId, handshake.deviceAddress)
                 }
                 if (!RelayEngineHolder.isAppInForeground && handshake.nodeId != lastNotifiedConnectedNodeId) {
                     lastNotifiedConnectedNodeId = handshake.nodeId
-                    showConnectedNotification(chatId, handshake.displayName.ifBlank { "OF Chat Peer" })
+                    showConnectedNotification(chatId, peerName)
                 } else if (handshake.nodeId != lastNotifiedConnectedNodeId) {
                     lastNotifiedConnectedNodeId = handshake.nodeId
                 }
@@ -365,13 +417,37 @@ class RelayMeshService : Service() {
                 if (RelayEngineHolder.isPeerInBlockCooldown(signal.senderId, signal.senderDeviceAddress)) {
                     return@collect
                 }
-                if (chatPrefs.isBlocked(signal.senderId, signal.senderDeviceAddress)) {
-                    return@collect
-                }
                 val peerName = signal.senderName.ifBlank { "OF Chat Peer" }
+                val isBlocked = chatPrefs.isBlocked(signal.senderId, signal.senderDeviceAddress)
+                val isLanTransport = engine.getPeerTransport(signal.senderId) == "LAN"
+
                 when (signal.kind) {
                     PacketKind.CONNECT_REQUEST -> {
-                        // System Wi-Fi Direct permission was already granted for this link, so auto-approve seamlessly
+                        if (isBlocked) {
+                            // Blocked peer sent a request: keep blocked & require blocker to Accept!
+                            requestStore.upsertIncomingRequest(
+                                peerId = signal.senderId,
+                                peerName = peerName,
+                                deviceAddress = signal.senderDeviceAddress,
+                                publicKeyBase64 = signal.senderPublicKeyBase64,
+                            )
+                            showConnectionRequestNotification(signal)
+                            return@collect
+                        }
+
+                        if (isLanTransport && !requestStore.isAccepted(signal.senderId, signal.senderDeviceAddress)) {
+                            // Same-Wi-Fi request from a new peer asks Accept/Reject cleanly
+                            requestStore.upsertIncomingRequest(
+                                peerId = signal.senderId,
+                                peerName = peerName,
+                                deviceAddress = signal.senderDeviceAddress,
+                                publicKeyBase64 = signal.senderPublicKeyBase64,
+                            )
+                            showConnectionRequestNotification(signal)
+                            return@collect
+                        }
+
+                        // Wi-Fi Direct system permission was already granted or peer is already accepted
                         cancelRequestNotification(signal.senderId)
                         requestStore.markAccepted(
                             peerId = signal.senderId,
@@ -393,6 +469,7 @@ class RelayMeshService : Service() {
                     }
 
                     PacketKind.CONNECT_ACCEPT -> {
+                        if (isBlocked) return@collect
                         cancelRequestNotification(signal.senderId)
                         requestStore.markAccepted(
                             peerId = signal.senderId,
@@ -422,6 +499,7 @@ class RelayMeshService : Service() {
                     }
 
                     PacketKind.CONNECT_REJECT -> {
+                        if (isBlocked) return@collect
                         cancelRequestNotification(signal.senderId)
                         requestStore.markRejected(
                             peerId = signal.senderId,
@@ -486,14 +564,22 @@ class RelayMeshService : Service() {
         }
 
         serviceScope.launch {
+            engine.incomingReadReceipts.collect { (senderId, upToTs) ->
+                repository.handleIncomingReadReceipt(senderId, upToTs)
+            }
+        }
+
+        serviceScope.launch {
             engine.state.collect { state ->
-                if (!state.isConnected) {
+                if (!state.isConnected && state.connectedPeerTransports.isEmpty()) {
                     lastNotifiedConnectedNodeId = null
                     RelayEngineHolder.activeIncomingCallId = null
                     stopCallRingtoneAndDismissNotification(applicationContext)
                 }
-                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                nm?.notify(NOTIFICATION_ID, buildNotification(state))
+                if (!RelayEngineHolder.stoppedByUser) {
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    nm?.notify(NOTIFICATION_ID, buildNotification(state))
+                }
             }
         }
     }
@@ -511,7 +597,11 @@ class RelayMeshService : Service() {
     }
 
     private fun disconnectAndShutdown() {
+        RelayEngineHolder.stoppedByUser = true
+        listenersStarted = false
         stopCallRingtoneAndDismissNotification(applicationContext)
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.cancelAll()
         val engine = RelayEngineHolder.getEngine(applicationContext)
         engine.disconnectAndStop()
         releaseKeepAliveLocks()
@@ -549,16 +639,22 @@ class RelayMeshService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val title = if (state.isConnected) {
+        val lanCount = state.connectedPeerTransports.values.count { it == "LAN" }
+        val hasAnyConnection = state.isConnected || state.connectedPeerTransports.isNotEmpty()
+        val title = if (hasAnyConnection) {
             getString(R.string.notif_connected_title)
         } else {
             getString(R.string.notif_standby_title)
         }
         val body = when {
+            state.isConnected && lanCount > 0 ->
+                "${state.connectedPeerName ?: "Direct P2P"} + $lanCount Same Wi-Fi • Tap Disconnect to stop"
             state.isConnected ->
-                "${state.connectedPeerName ?: state.connectedPeerSummary ?: "Direct P2P link active"} • Swipe app from Recents to disconnect"
+                "${state.connectedPeerName ?: state.connectedPeerSummary ?: "Direct P2P link active"} • Tap Disconnect to stop"
+            lanCount > 0 ->
+                "$lanCount peer(s) connected via Same Wi-Fi • Tap Disconnect to stop"
             state.socketServerActive ->
-                "Direct Wi-Fi P2P listener active in background"
+                "Wi-Fi Direct & Same Wi-Fi listener active in background"
             else ->
                 "Tap to return to OF Chat"
         }

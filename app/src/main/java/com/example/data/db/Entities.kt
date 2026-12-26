@@ -22,6 +22,7 @@ object DeliveryState {
     const val SENT = "SENT"
     const val RELAYED = "RELAYED"
     const val DELIVERED = "DELIVERED"
+    const val SEEN = "SEEN"
     const val LOCAL = "LOCAL"
     const val FAILED = "FAILED"
 }
@@ -29,6 +30,7 @@ object DeliveryState {
 object LinkType {
     const val SELF = "SELF"
     const val DIRECT = "DIRECT"
+    const val LAN = "LAN"
     const val RELAY = "RELAY"
 }
 
