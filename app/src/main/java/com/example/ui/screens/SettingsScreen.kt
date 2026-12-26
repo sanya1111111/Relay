@@ -4,11 +4,8 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -16,19 +13,27 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.PrivacyTip
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -51,8 +56,10 @@ import com.example.ui.components.GlassCard
 import com.example.ui.components.MonogramAvatar
 import com.example.ui.components.SectionHeader
 import com.example.ui.theme.AccentIce
+import com.example.ui.theme.GlassHairline
 import com.example.ui.theme.GlassSurface
 import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.StatusReady
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
@@ -64,6 +71,8 @@ import java.util.Locale
 fun SettingsScreen(
     profile: LocalProfile,
     localFingerprint: String,
+    isLightMode: Boolean = false,
+    onToggleLightMode: () -> Unit = {},
     onUpdateProfile: (name: String, bio: String, pickedAvatar: Uri?, keepExisting: Boolean) -> Unit,
     onExportBackup: (Uri) -> Unit,
     onImportBackup: (Uri) -> Unit,
@@ -71,6 +80,8 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
 ) {
     var showEditDialog by remember { mutableStateOf(false) }
+    var showUserGuideDialog by remember { mutableStateOf(false) }
+    var showPrivacyDialog by remember { mutableStateOf(false) }
 
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
@@ -90,11 +101,37 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item(key = "header") {
-            Text(
-                text = "Settings",
-                style = MaterialTheme.typography.headlineMedium,
-                color = TextPrimary,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Settings",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = TextPrimary,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    onClick = onToggleLightMode,
+                    modifier = Modifier.testTag("settings_theme_toggle_button"),
+                ) {
+                    Icon(
+                        imageVector = if (isLightMode) Icons.Rounded.DarkMode else Icons.Rounded.LightMode,
+                        contentDescription = if (isLightMode) "Switch to Dark mode" else "Switch to Light mode",
+                        tint = AccentIce,
+                    )
+                }
+                IconButton(
+                    onClick = { showEditDialog = true },
+                    modifier = Modifier.testTag("settings_top_edit_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = "Edit profile",
+                        tint = AccentIce,
+                    )
+                }
+            }
         }
 
         // Local Profile Card
@@ -195,6 +232,84 @@ fun SettingsScreen(
             }
         }
 
+        // Help & Legal: User Guide BEFORE Privacy Policy
+        item(key = "help_and_privacy") {
+            SectionHeader("Guide & Privacy")
+            GlassCard(contentPadding = PaddingValues(vertical = 4.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 58.dp)
+                        .clickable { showUserGuideDialog = true }
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .testTag("settings_user_guide_button"),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.MenuBook,
+                        contentDescription = null,
+                        tint = AccentIce,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "User Guide",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = TextPrimary,
+                        )
+                        Text(
+                            text = "Learn how to use every feature in OF Chat",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary,
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = TextTertiary,
+                    )
+                }
+
+                HorizontalDivider(color = GlassHairline, thickness = 0.6.dp)
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 58.dp)
+                        .clickable { showPrivacyDialog = true }
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .testTag("settings_privacy_policy_button"),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PrivacyTip,
+                        contentDescription = null,
+                        tint = StatusReady,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Privacy Policy",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = TextPrimary,
+                        )
+                        Text(
+                            text = "100% offline • Zero cloud servers or tracking",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary,
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = TextTertiary,
+                    )
+                }
+            }
+        }
+
         // Developer Contact at the very bottom
         item(key = "developer_contact") {
             SectionHeader("Developer")
@@ -217,10 +332,127 @@ fun SettingsScreen(
             },
         )
     }
+
+    if (showUserGuideDialog) {
+        UserGuideDialog(onDismiss = { showUserGuideDialog = false })
+    }
+
+    if (showPrivacyDialog) {
+        PrivacyPolicyDialog(onDismiss = { showPrivacyDialog = false })
+    }
 }
 
 @Composable
-private fun EditProfileDialog(
+private fun UserGuideDialog(onDismiss: () -> Unit) {
+    val sections = remember {
+        listOf(
+            "1. Connect Offline" to "Turn on Wi-Fi, Location Services, and allow Nearby Wi-Fi permission. Tap any nearby phone to send a Wi-Fi Direct invite — once you tap Allow on the system popup, both phones connect and unlock chat automatically.",
+            "2. Messaging, Reactions & Replies" to "Type messages, send 1–5 emojis as Jumbo Emojis, swipe right on incoming or left on outgoing messages to reply, and long-press any message to preview it, react with emojis (+ for full picker), Reply, Copy, or Forward.",
+            "3. Quick Like & Voice Notes" to "Tap the Mic icon to record and stop voice notes. Tap the emoji button on the far right to send a quick reaction instantly, or long-press it to customize the emoji per chat.",
+            "4. Original Files, Photos & Save Once" to "Send multiple photos, videos, or files together — original filenames are preserved. Tap any photo to swipe left/right through all chat photos. Each photo or file can only be saved once to prevent duplicates.",
+            "5. Audio & Video Calls" to "Tap the Phone or Video button inside an active chat. When minimized, incoming calls ring with green Accept and red Decline buttons. Opening the app automatically clears active notifications.",
+            "6. Themes, Wallpapers & Dark/Light Mode" to "Tap the Sun/Moon icon at the top-right to switch Dark and Light mode anytime. Inside a chat, tap + → Theme to change color themes or pick a custom photo wallpaper (zooms cleanly without stretching).",
+            "7. Chat Lock, Block & Profile Sync" to "Long-press a chat on Home to Lock (PIN / Biometric), Block, or Delete it. Blocking disconnects the peer and deletes the Wi-Fi Direct group. If they send a new invite and you allow the system popup, they unblock automatically. Your name, bio, and profile photo sync automatically to connected peers.",
+            "8. Background Keep-Alive & Inline Reply" to "OF Chat keeps your direct socket alive when minimized. Reply straight from background message notifications without reopening the app.",
+            "9. Backup & Restore" to "Use Settings → Backup & Restore (JSON) to export or restore your local conversations and chat themes offline using Android's document picker.",
+        )
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = GlassSurface,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = { Text("OF Chat User Guide") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                sections.forEach { (heading, body) ->
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(
+                            text = heading,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = body,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Got it", color = AccentIce, fontWeight = FontWeight.SemiBold)
+            }
+        },
+    )
+}
+
+@Composable
+private fun PrivacyPolicyDialog(onDismiss: () -> Unit) {
+    val clauses = remember {
+        listOf(
+            "No Cloud Servers or Tracking" to "OF Chat operates strictly offline phone-to-phone over Android Wi-Fi Direct. We do not collect, transmit, store, or sell personal data, analytics, contacts, or location history on any external server.",
+            "End-to-End Encryption" to "Direct messages and metadata are encrypted on your device using ECDH P-256 key exchange and AES-256-GCM before leaving your phone.",
+            "Local Storage Only" to "All conversations, media files, wallpapers, profile photos, PIN hashes, and settings are stored solely inside your device's private app storage. Uninstalling the app or deleting a chat removes that data locally.",
+            "Permissions Purpose" to "Wi-Fi / Nearby Devices and Location are used strictly by Android to discover nearby Wi-Fi Direct phones (never to track your GPS location). Microphone and Camera are used only during voice notes and live calls. Notifications keep connections alive and alert you to incoming messages and calls.",
+            "User Control & Backups" to "You can lock chats with a PIN/Biometric, block peers (instantly severing connections and removing the Wi-Fi Direct group), export/restore local JSON backups (with PIN hashes omitted), or delete chats anytime.",
+            "Photo & File Access" to "OF Chat uses Android's zero-permission Photo Picker and Storage Access Framework so the app only accesses items you explicitly select.",
+        )
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = GlassSurface,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = { Text("Privacy Policy") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "Effective: Local Offline Build",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StatusReady,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                clauses.forEach { (heading, body) ->
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(
+                            text = heading,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = body,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", color = AccentIce, fontWeight = FontWeight.SemiBold)
+            }
+        },
+    )
+}
+
+@Composable
+internal fun EditProfileDialog(
     profile: LocalProfile,
     onDismiss: () -> Unit,
     onSave: (String, String, Uri?, Boolean) -> Unit,

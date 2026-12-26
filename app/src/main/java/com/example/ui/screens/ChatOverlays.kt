@@ -702,19 +702,23 @@ fun SwipeablePhotoViewerDialog(
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
                                 .fillMaxSize()
-                                .pointerInput(page) {
-                                    detectTransformGestures { _, pan, zoom, _ ->
-                                        val newScale = (scale * zoom).coerceIn(1f, 4f)
-                                        if (newScale > 1.05f || zoom != 1f) {
-                                            scale = newScale
-                                            offset = if (newScale > 1.05f) {
-                                                Offset(offset.x + pan.x, offset.y + pan.y)
-                                            } else {
-                                                Offset.Zero
+                                .then(
+                                    if (scale > 1.05f) {
+                                        Modifier.pointerInput(page, true) {
+                                            detectTransformGestures { _, pan, zoom, _ ->
+                                                val newScale = (scale * zoom).coerceIn(1f, 4f)
+                                                scale = newScale
+                                                offset = if (newScale > 1.05f) {
+                                                    Offset(offset.x + pan.x, offset.y + pan.y)
+                                                } else {
+                                                    Offset.Zero
+                                                }
                                             }
                                         }
-                                    }
-                                }
+                                    } else {
+                                        Modifier
+                                    },
+                                )
                                 .graphicsLayer(
                                     scaleX = scale,
                                     scaleY = scale,
@@ -726,14 +730,14 @@ fun SwipeablePhotoViewerDialog(
                         Icon(
                             imageVector = Icons.Rounded.Image,
                             contentDescription = null,
-                            tint = TextTertiary,
+                            tint = Color(0xFF94A3B8),
                             modifier = Modifier.size(56.dp),
                         )
                     }
                 }
             }
 
-            // Top overlay bar
+            // Top overlay bar (always crisp white on dark cinema backdrop)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -747,13 +751,13 @@ fun SwipeablePhotoViewerDialog(
                     onClick = onDismiss,
                     modifier = Modifier.testTag("photo_viewer_close"),
                 ) {
-                    Icon(Icons.Rounded.Close, contentDescription = "Close photo viewer", tint = TextPrimary)
+                    Icon(Icons.Rounded.Close, contentDescription = "Close photo viewer", tint = Color.White)
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = currentMsg.mediaName ?: "Photo",
                         style = MaterialTheme.typography.titleSmall,
-                        color = TextPrimary,
+                        color = Color.White,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -761,7 +765,7 @@ fun SwipeablePhotoViewerDialog(
                         Text(
                             text = "${pagerState.currentPage + 1} / ${photos.size} • Swipe to browse",
                             style = MaterialTheme.typography.labelSmall,
-                            color = TextSecondary,
+                            color = Color(0xFFCBD5E1),
                         )
                     }
                 }
@@ -777,7 +781,7 @@ fun SwipeablePhotoViewerDialog(
                     onClick = { onOpenExternal(currentMsg) },
                     modifier = Modifier.testTag("photo_viewer_open_external"),
                 ) {
-                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Open photo", tint = TextPrimary)
+                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Open photo", tint = Color.White)
                 }
                 IconButton(
                     onClick = { onDownloadOne(currentMsg) },

@@ -119,6 +119,70 @@ object ChatThemes {
         CrimsonAsh,
     )
 
-    fun byId(id: String?): ChatThemePalette =
-        all.firstOrNull { it.id == id } ?: ObsidianSlate
+    fun byId(id: String?): ChatThemePalette {
+        val base = all.firstOrNull { it.id == id } ?: ObsidianSlate
+        if (!isLightThemeActive) return base
+        return when (base.id) {
+            DeepFjord.id -> base.copy(
+                backgroundBase = Color(0xFFECF6F7),
+                ambientGlow = Color(0xFFC2E4E7),
+                outgoingBubble = Color(0xFFCCEAEF),
+                outgoingBorder = Color(0x66156973),
+                outgoingText = Color(0xFF0A2A2F),
+                incomingBubble = Color(0xFFFFFFFF),
+                incomingBorder = Color(0x1F0F1C33),
+                accent = Color(0xFF0E7490),
+            )
+            MidnightPlum.id -> base.copy(
+                backgroundBase = Color(0xFFF5EFFB),
+                ambientGlow = Color(0xFFE0CCF4),
+                outgoingBubble = Color(0xFFE6D6F7),
+                outgoingBorder = Color(0x666D28D9),
+                outgoingText = Color(0xFF281140),
+                incomingBubble = Color(0xFFFFFFFF),
+                incomingBorder = Color(0x1F0F1C33),
+                accent = Color(0xFF7C3AED),
+            )
+            GraphiteAmber.id -> base.copy(
+                backgroundBase = Color(0xFFFAF4EB),
+                ambientGlow = Color(0xFFF0DFC2),
+                outgoingBubble = Color(0xFFF2E2C4),
+                outgoingBorder = Color(0x66B45309),
+                outgoingText = Color(0xFF332009),
+                incomingBubble = Color(0xFFFFFFFF),
+                incomingBorder = Color(0x1F0F1C33),
+                accent = Color(0xFFB45309),
+            )
+            PineMist.id -> base.copy(
+                backgroundBase = Color(0xFFEDF7F2),
+                ambientGlow = Color(0xFFC6E8D8),
+                outgoingBubble = Color(0xFFCDEBD9),
+                outgoingBorder = Color(0x6615803D),
+                outgoingText = Color(0xFF0B2E1B),
+                incomingBubble = Color(0xFFFFFFFF),
+                incomingBorder = Color(0x1F0F1C33),
+                accent = Color(0xFF15803D),
+            )
+            CrimsonAsh.id -> base.copy(
+                backgroundBase = Color(0xFFFAF0F2),
+                ambientGlow = Color(0xFFF2CDD4),
+                outgoingBubble = Color(0xFFF4D4DA),
+                outgoingBorder = Color(0x66BE123C),
+                outgoingText = Color(0xFF3B0D18),
+                incomingBubble = Color(0xFFFFFFFF),
+                incomingBorder = Color(0x1F0F1C33),
+                accent = Color(0xFFBE123C),
+            )
+            else -> base.copy(
+                backgroundBase = Color(0xFFF0F5FC),
+                ambientGlow = Color(0xFFCFE0F8),
+                outgoingBubble = Color(0xFFD5E5FB),
+                outgoingBorder = Color(0x662B63B8),
+                outgoingText = Color(0xFF0E1E38),
+                incomingBubble = Color(0xFFFFFFFF),
+                incomingBorder = Color(0x1F0F1C33),
+                accent = Color(0xFF2B63B8),
+            )
+        }
+    }
 }

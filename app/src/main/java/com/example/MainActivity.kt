@@ -101,8 +101,23 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
         setContent {
-            RelayTheme {
-                RelayAppRoot(viewModel = viewModel)
+            val isLightMode by viewModel.isLightMode.collectAsStateWithLifecycle()
+            LaunchedEffect(isLightMode) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (isLightMode) {
+                        SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (isLightMode) {
+                        SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                    },
+                )
+            }
+            RelayTheme(isLightMode = isLightMode) {
+                RelayAppRoot(viewModel = viewModel, isLightMode = isLightMode)
             }
         }
     }
@@ -146,7 +161,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun RelayAppRoot(viewModel: RelayViewModel) {
+private fun RelayAppRoot(viewModel: RelayViewModel, isLightMode: Boolean) {
     val profile by viewModel.profile.collectAsStateWithLifecycle()
     val chats by viewModel.chats.collectAsStateWithLifecycle()
     val gate by viewModel.environmentGate.collectAsStateWithLifecycle()
@@ -354,6 +369,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                                         typingPeerIds = typingPeerIds,
                                         peerActivities = peerActivities,
                                         blockedPeerKeys = blockedPeerKeys,
+                                        isLightMode = isLightMode,
                                         localFingerprint = localFingerprint,
                                         viewModel = viewModel,
                                     )
@@ -421,6 +437,7 @@ private fun RelayAppRoot(viewModel: RelayViewModel) {
                                         typingPeerIds = typingPeerIds,
                                         peerActivities = peerActivities,
                                         blockedPeerKeys = blockedPeerKeys,
+                                        isLightMode = isLightMode,
                                         localFingerprint = localFingerprint,
                                         viewModel = viewModel,
                                     )
@@ -457,6 +474,7 @@ private fun MainTabContent(
     typingPeerIds: Set<String>,
     peerActivities: Map<String, String>,
     blockedPeerKeys: Set<String>,
+    isLightMode: Boolean,
     localFingerprint: String,
     viewModel: RelayViewModel,
 ) {
@@ -481,6 +499,11 @@ private fun MainTabContent(
                 typingPeerIds = typingPeerIds,
                 peerActivities = peerActivities,
                 blockedPeerKeys = blockedPeerKeys,
+                isLightMode = isLightMode,
+                onToggleLightMode = { viewModel.toggleLightMode() },
+                onUpdateProfile = { name, bio, avatar, keep ->
+                    viewModel.updateProfile(name, bio, avatar, keep)
+                },
                 onToggleBlockChat = { viewModel.toggleBlockChat(it) },
                 onEnableLockChat = { chatId, pin, bio -> viewModel.enableChatLock(chatId, pin, bio) },
                 onDisableLockChat = { chatId -> viewModel.disableChatLock(chatId) },
@@ -512,6 +535,8 @@ private fun MainTabContent(
             MainTab.SETTINGS -> SettingsScreen(
                 profile = profile,
                 localFingerprint = localFingerprint,
+                isLightMode = isLightMode,
+                onToggleLightMode = { viewModel.toggleLightMode() },
                 onUpdateProfile = { name, bio, avatar, keep ->
                     viewModel.updateProfile(name, bio, avatar, keep)
                 },

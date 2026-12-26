@@ -61,6 +61,8 @@ data class PeerHandshake(
     val publicKeyBase64: String,
     val deviceAddress: String,
     val remoteIp: String,
+    val bio: String = "",
+    val avatarBase64: String = "",
 )
 
 @Immutable
@@ -200,6 +202,8 @@ class WifiDirectRelayEngine(private val context: Context) {
     private var localDisplayName: String = "OF Chat User"
     private var localPublicKeyBase64: String = ""
     private var localDeviceAddress: String = ""
+    private var localBio: String = ""
+    private var localAvatarBase64: String = ""
 
     private val intentFilter = IntentFilter().apply {
         addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
@@ -256,6 +260,8 @@ class WifiDirectRelayEngine(private val context: Context) {
         nodeId: String,
         displayName: String,
         publicKeyBase64: String,
+        bio: String = localBio,
+        avatarBase64: String = localAvatarBase64,
     ) {
         if (!scope.isActive) {
             scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -263,6 +269,8 @@ class WifiDirectRelayEngine(private val context: Context) {
         localNodeId = nodeId
         if (displayName.isNotBlank()) localDisplayName = displayName.trim()
         if (publicKeyBase64.isNotBlank()) localPublicKeyBase64 = publicKeyBase64
+        localBio = bio.trim()
+        localAvatarBase64 = avatarBase64
 
         val mgr = manager
         if (mgr == null) {
@@ -388,9 +396,16 @@ class WifiDirectRelayEngine(private val context: Context) {
         return transmitPacket(packet)
     }
 
-    fun updateIdentity(displayName: String, publicKeyBase64: String) {
+    fun updateIdentity(
+        displayName: String,
+        publicKeyBase64: String,
+        bio: String = localBio,
+        avatarBase64: String = localAvatarBase64,
+    ) {
         if (displayName.isNotBlank()) localDisplayName = displayName.trim()
         if (publicKeyBase64.isNotBlank()) localPublicKeyBase64 = publicKeyBase64
+        localBio = bio.trim()
+        localAvatarBase64 = avatarBase64
         val session = activeSession
         if (session != null && !session.closed) {
             scope.launch { session.writePacket(buildHelloPacket()) }
@@ -1160,6 +1175,8 @@ class WifiDirectRelayEngine(private val context: Context) {
                         publicKeyBase64 = packet.senderPublicKeyBase64,
                         deviceAddress = realAddr.orEmpty(),
                         remoteIp = remoteHost,
+                        bio = packet.senderBio,
+                        avatarBase64 = packet.senderAvatarBase64,
                     ),
                 )
                 if (session.helloSent.compareAndSet(false, true)) {
@@ -1355,6 +1372,8 @@ class WifiDirectRelayEngine(private val context: Context) {
         senderName = localDisplayName,
         senderPublicKeyBase64 = localPublicKeyBase64,
         senderDeviceAddress = localDeviceAddress,
+        senderBio = localBio,
+        senderAvatarBase64 = localAvatarBase64,
         recipientId = "DIRECT",
         hopCount = 1,
         ttl = 1,

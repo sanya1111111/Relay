@@ -24,6 +24,7 @@ import androidx.core.app.RemoteInput
 import androidx.core.app.ServiceCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.util.MediaHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -269,10 +270,13 @@ class RelayMeshService : Service() {
             repository.deduplicateChats()
             val nodeId = profileStore.ensureNodeId()
             val profile = profileStore.profileFlow.first()
+            val avatarB64 = MediaHelper.encodeAvatarThumbnailBase64(profile.avatarUri)
             engine.start(
                 nodeId = nodeId,
                 displayName = profile.displayName.ifBlank { "OF Chat User" },
                 publicKeyBase64 = crypto.getLocalPublicKeyBase64(),
+                bio = profile.bio,
+                avatarBase64 = avatarB64,
             )
         }
 
@@ -315,57 +319,76 @@ class RelayMeshService : Service() {
 
         serviceScope.launch {
             engine.peerHandshakes.collect { handshake ->
+                // Ignore dying packets from a peer the user just blocked while the P2P group is tearing down
+                if (RelayEngineHolder.isPeerInBlockCooldown(handshake.nodeId, handshake.deviceAddress)) {
+                    return@collect
+                }
+
+                // If a previously blocked peer sent a new invite AND user allowed the OS Wi-Fi Direct popup,
+                // unblock them automatically and restore chat access.
+                if (chatPrefs.isBlocked(handshake.nodeId, handshake.deviceAddress)) {
+                    chatPrefs.unblock(handshake.nodeId, handshake.deviceAddress)
+                }
+
                 requestStore.migratePeerKey(
                     nodeId = handshake.nodeId,
                     displayName = handshake.displayName,
                     deviceAddress = handshake.deviceAddress,
                     publicKeyBase64 = handshake.publicKeyBase64,
                 )
-                val alreadyAccepted = requestStore.isAccepted(handshake.nodeId, handshake.deviceAddress)
-                val initiatedByUs = engine.consumeConnectInitiatedByUs()
-                if (alreadyAccepted) {
-                    val chatId = repository.handlePeerHandshake(handshake)
-                    serviceScope.launch {
-                        repository.flushPendingOutboxForPeer(handshake.nodeId, handshake.deviceAddress)
-                    }
-                    if (!RelayEngineHolder.isAppInForeground &&
-                        !chatPrefs.isBlocked(handshake.nodeId, handshake.deviceAddress) &&
-                        handshake.nodeId != lastNotifiedConnectedNodeId
-                    ) {
-                        lastNotifiedConnectedNodeId = handshake.nodeId
-                        showConnectedNotification(chatId, handshake.displayName.ifBlank { "OF Chat Peer" })
-                    } else if (handshake.nodeId != lastNotifiedConnectedNodeId) {
-                        lastNotifiedConnectedNodeId = handshake.nodeId
-                    }
-                } else {
+
+                // Allowing the system Wi-Fi Direct popup approves the peer automatically — no second in-app Accept needed!
+                cancelRequestNotification(handshake.nodeId)
+                requestStore.markAccepted(
+                    peerId = handshake.nodeId,
+                    peerName = handshake.displayName.ifBlank { "OF Chat Peer" },
+                    deviceAddress = handshake.deviceAddress,
+                    publicKeyBase64 = handshake.publicKeyBase64,
+                )
+                engine.consumeConnectInitiatedByUs()
+
+                val chatId = repository.handlePeerHandshake(handshake)
+                serviceScope.launch {
+                    repository.flushPendingOutboxForPeer(handshake.nodeId, handshake.deviceAddress)
+                }
+                if (!RelayEngineHolder.isAppInForeground && handshake.nodeId != lastNotifiedConnectedNodeId) {
                     lastNotifiedConnectedNodeId = handshake.nodeId
-                    if (initiatedByUs) {
-                        requestStore.upsertOutgoingRequest(
-                            peerId = handshake.nodeId,
-                            peerName = handshake.displayName.ifBlank { "OF Chat Peer" },
-                            deviceAddress = handshake.deviceAddress,
-                            publicKeyBase64 = handshake.publicKeyBase64,
-                        )
-                        engine.sendConnectionSignalSuspend(PacketKind.CONNECT_REQUEST, handshake.nodeId)
-                    }
+                    showConnectedNotification(chatId, handshake.displayName.ifBlank { "OF Chat Peer" })
+                } else if (handshake.nodeId != lastNotifiedConnectedNodeId) {
+                    lastNotifiedConnectedNodeId = handshake.nodeId
                 }
             }
         }
 
         serviceScope.launch {
             engine.incomingConnectionSignals.collect { signal ->
-                if (chatPrefs.isBlocked(signal.senderId, signal.senderDeviceAddress)) return@collect
+                if (RelayEngineHolder.isPeerInBlockCooldown(signal.senderId, signal.senderDeviceAddress)) {
+                    return@collect
+                }
+                if (chatPrefs.isBlocked(signal.senderId, signal.senderDeviceAddress)) {
+                    return@collect
+                }
                 val peerName = signal.senderName.ifBlank { "OF Chat Peer" }
                 when (signal.kind) {
                     PacketKind.CONNECT_REQUEST -> {
-                        requestStore.upsertIncomingRequest(
+                        // System Wi-Fi Direct permission was already granted for this link, so auto-approve seamlessly
+                        cancelRequestNotification(signal.senderId)
+                        requestStore.markAccepted(
                             peerId = signal.senderId,
                             peerName = peerName,
                             deviceAddress = signal.senderDeviceAddress,
                             publicKeyBase64 = signal.senderPublicKeyBase64,
                         )
-                        if (!RelayEngineHolder.isAppInForeground || !RelayEngineHolder.isRequestsTabVisible) {
-                            showConnectionRequestNotification(signal)
+                        engine.sendConnectionSignalSuspend(PacketKind.CONNECT_ACCEPT, signal.senderId)
+                        repository.openOrCreatePeerChat(
+                            peerId = signal.senderId,
+                            peerName = peerName,
+                            deviceAddress = signal.senderDeviceAddress,
+                            peerPubKey = signal.senderPublicKeyBase64,
+                            preferIncomingDisplayName = true,
+                        )
+                        serviceScope.launch {
+                            repository.flushPendingOutboxForPeer(signal.senderId, signal.senderDeviceAddress)
                         }
                     }
 

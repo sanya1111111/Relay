@@ -29,7 +29,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
@@ -45,6 +48,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
@@ -116,6 +120,9 @@ fun ChatsListScreen(
     peerActivities: Map<String, String> = emptyMap(),
     blockedPeerKeys: Set<String> = emptySet(),
     connectionRequests: List<ConnectionRequestItem> = emptyList(),
+    isLightMode: Boolean = false,
+    onToggleLightMode: () -> Unit = {},
+    onUpdateProfile: (name: String, bio: String, pickedAvatar: android.net.Uri?, keepExisting: Boolean) -> Unit = { _, _, _, _ -> },
     onToggleBlockChat: (ChatThreadEntity) -> Unit = {},
     onEnableLockChat: (chatId: String, pin: String, biometric: Boolean) -> Unit = { _, _, _ -> },
     onDisableLockChat: (chatId: String) -> Unit = {},
@@ -126,6 +133,7 @@ fun ChatsListScreen(
     var longPressTargetChat by remember { mutableStateOf<ChatThreadEntity?>(null) }
     var lockConfigTargetChat by remember { mutableStateOf<ChatThreadEntity?>(null) }
     var deleteConfirmTargetChat by remember { mutableStateOf<ChatThreadEntity?>(null) }
+    var showEditProfileDialog by remember { mutableStateOf(false) }
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) {
@@ -204,6 +212,26 @@ fun ChatsListScreen(
                         text = profile.displayName.ifBlank { "Local profile" },
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary,
+                    )
+                }
+                IconButton(
+                    onClick = onToggleLightMode,
+                    modifier = Modifier.testTag("home_theme_toggle_button"),
+                ) {
+                    Icon(
+                        imageVector = if (isLightMode) Icons.Rounded.DarkMode else Icons.Rounded.LightMode,
+                        contentDescription = if (isLightMode) "Switch to Dark mode" else "Switch to Light mode",
+                        tint = AccentIce,
+                    )
+                }
+                IconButton(
+                    onClick = { showEditProfileDialog = true },
+                    modifier = Modifier.testTag("home_edit_profile_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = "Edit profile",
+                        tint = AccentIce,
                     )
                 }
             }
@@ -569,6 +597,17 @@ fun ChatsListScreen(
                 ) {
                     Text("Delete", fontWeight = FontWeight.SemiBold)
                 }
+            },
+        )
+    }
+
+    if (showEditProfileDialog) {
+        EditProfileDialog(
+            profile = profile,
+            onDismiss = { showEditProfileDialog = false },
+            onSave = { name, bio, picked, keepExisting ->
+                onUpdateProfile(name, bio, picked, keepExisting)
+                showEditProfileDialog = false
             },
         )
     }

@@ -39,20 +39,23 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.ui.theme.AccentIce
+import com.example.ui.theme.GlassFillStrong
+import com.example.ui.theme.GlassFillSubtle
 import com.example.ui.theme.GlassHairline
 import com.example.ui.theme.GlassSurface
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.isLightThemeActive
 
 /**
- * High-performance GPU-friendly obsidian atmospheric background.
+ * High-performance GPU-friendly Liquid Glass atmospheric background (dark obsidian or light porcelain).
  * Avoids heavy nested BackdropFilter blur passes inside scroll lists to maintain 60/120fps.
  */
 @Composable
 fun ObsidianGlassBackground(
     modifier: Modifier = Modifier,
     baseColor: Color = ObsidianBg,
-    glowColor: Color = Color(0xFF1A2233),
+    glowColor: Color = if (isLightThemeActive) Color(0xFFC9DBF5) else Color(0xFF1A2233),
     content: @Composable () -> Unit,
 ) {
     Box(
@@ -89,8 +92,8 @@ fun GlassCard(
     modifier: Modifier = Modifier,
     shape: Shape = RoundedCornerShape(22.dp),
     borderColor: Color = GlassHairline,
-    fillTop: Color = Color(0x18FFFFFF),
-    fillBottom: Color = Color(0x0AFFFFFF),
+    fillTop: Color = GlassFillStrong,
+    fillBottom: Color = GlassFillSubtle,
     contentPadding: PaddingValues = PaddingValues(16.dp),
     onClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
@@ -111,7 +114,7 @@ fun GlassCard(
             onClick = onClick,
             modifier = modifier,
             shape = shape,
-            color = GlassSurface.copy(alpha = 0.78f),
+            color = GlassSurface.copy(alpha = if (isLightThemeActive) 0.90f else 0.78f),
             border = borderStroke,
         ) {
             Column(
@@ -125,7 +128,7 @@ fun GlassCard(
         Surface(
             modifier = modifier,
             shape = shape,
-            color = GlassSurface.copy(alpha = 0.78f),
+            color = GlassSurface.copy(alpha = if (isLightThemeActive) 0.90f else 0.78f),
             border = borderStroke,
         ) {
             Column(
@@ -154,14 +157,14 @@ fun MonogramAvatar(
             .background(
                 Brush.linearGradient(
                     colors = listOf(
-                        accentColor.copy(alpha = 0.34f),
-                        Color(0xFF1A2030),
+                        accentColor.copy(alpha = if (isLightThemeActive) 0.24f else 0.34f),
+                        if (isLightThemeActive) Color(0xFFDCE6F4) else Color(0xFF1A2030),
                     ),
                 ),
             )
             .border(
                 width = 0.85.dp,
-                color = Color(0x33FFFFFF),
+                color = if (isLightThemeActive) Color(0x28142542) else Color(0x33FFFFFF),
                 shape = CircleShape,
             ),
         contentAlignment = Alignment.Center,

@@ -3,6 +3,8 @@ package com.example.util
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.net.Uri
@@ -10,14 +12,19 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.util.Base64
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
+import com.example.p2p.RelayEngineHolder
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+
+class AlreadySavedException(message: String) : IllegalStateException(message)
 
 data class CopiedMediaInfo(
     val internalUri: String,
@@ -27,10 +34,24 @@ data class CopiedMediaInfo(
 
 object MediaHelper {
 
+    /**
+     * Keeps the original filename intact (including spaces and Unicode characters)
+     * while stripping only illegal filesystem path characters.
+     */
+    fun sanitizeOriginalFileName(rawName: String?, fallbackName: String): String {
+        val candidate = rawName
+            ?.substringAfterLast('/')
+            ?.substringAfterLast('\\')
+            ?.replace(Regex("[\\\\/:*?\"<>|\\x00]"), "_")
+            ?.trim()
+            .orEmpty()
+        return candidate.ifBlank { fallbackName }
+    }
+
     fun copyUriToInternal(context: Context, sourceUri: Uri, subdir: String, defaultExt: String): CopiedMediaInfo? {
         return runCatching {
             val dir = File(context.filesDir, subdir).apply { mkdirs() }
-            var displayName = "attachment.$defaultExt"
+            var displayName = ""
             var sizeBytes = 0L
 
             context.contentResolver.query(
@@ -44,7 +65,7 @@ object MediaHelper {
                     val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                     val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
                     if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
-                        displayName = cursor.getString(nameIdx)
+                        displayName = cursor.getString(nameIdx).orEmpty()
                     }
                     if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
                         sizeBytes = cursor.getLong(sizeIdx)
@@ -52,17 +73,78 @@ object MediaHelper {
                 }
             }
 
-            val safeName = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-            val destFile = File(dir, "${UUID.randomUUID().toString().take(8)}_$safeName")
+            if (displayName.isBlank()) {
+                val seg = sourceUri.lastPathSegment?.substringAfterLast('/').orEmpty()
+                displayName = if (seg.contains('.') && !seg.startsWith("msf:")) seg else ""
+            }
+            if (displayName.isBlank()) {
+                val mime = context.contentResolver.getType(sourceUri)
+                val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime).orEmpty().ifBlank { defaultExt }
+                displayName = "attachment.$ext"
+            }
+
+            val cleanOriginalName = sanitizeOriginalFileName(displayName, "attachment.$defaultExt")
+            // Store inside a unique subdirectory so the file itself keeps its EXACT original filename
+            val itemDir = File(dir, UUID.randomUUID().toString().take(8)).apply { mkdirs() }
+            val destFile = File(itemDir, cleanOriginalName)
             context.contentResolver.openInputStream(sourceUri)?.use { input ->
                 destFile.outputStream().use { output -> input.copyTo(output) }
             } ?: return null
 
             CopiedMediaInfo(
                 internalUri = Uri.fromFile(destFile).toString(),
-                displayName = displayName,
+                displayName = cleanOriginalName,
                 sizeBytes = if (sizeBytes > 0L) sizeBytes else destFile.length(),
             )
+        }.getOrNull()
+    }
+
+    /**
+     * Compresses the local user's profile avatar into a compact JPEG thumbnail (max 220px)
+     * suitable for instant P2P handshake sync with zero socket lag.
+     */
+    fun encodeAvatarThumbnailBase64(avatarUri: String?): String {
+        val file = resolveLocalFile(avatarUri) ?: return ""
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            val maxDim = 220
+            var sample = 1
+            val longest = maxOf(bounds.outWidth, bounds.outHeight)
+            while (longest / sample > maxDim * 2) {
+                sample *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val decoded = BitmapFactory.decodeFile(file.absolutePath, decodeOpts) ?: return@runCatching ""
+            val scale = minOf(1f, maxDim.toFloat() / maxOf(decoded.width, decoded.height).coerceAtLeast(1))
+            val scaled = if (scale < 1f) {
+                Bitmap.createScaledBitmap(
+                    decoded,
+                    (decoded.width * scale).toInt().coerceAtLeast(1),
+                    (decoded.height * scale).toInt().coerceAtLeast(1),
+                    true,
+                ).also { if (it !== decoded) decoded.recycle() }
+            } else {
+                decoded
+            }
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 76, out)
+            scaled.recycle()
+            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        }.getOrDefault("")
+    }
+
+    /** Saves a peer's synced avatar thumbnail locally and returns a file:// URI. */
+    fun savePeerAvatarFromBase64(context: Context, peerId: String, avatarBase64: String): String? {
+        if (avatarBase64.isBlank()) return null
+        return runCatching {
+            val bytes = Base64.decode(avatarBase64, Base64.NO_WRAP)
+            if (bytes.isEmpty()) return@runCatching null
+            val dir = File(context.filesDir, "peer_avatars").apply { mkdirs() }
+            val safeId = peerId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+            val file = File(dir, "$safeId.jpg")
+            file.writeBytes(bytes)
+            Uri.fromFile(file).toString()
         }.getOrNull()
     }
 
@@ -112,12 +194,21 @@ object MediaHelper {
         context.startActivity(chooser)
     }
 
-    fun saveImageToGallery(context: Context, uriString: String, displayName: String): Result<String> = runCatching {
+    fun saveImageToGallery(
+        context: Context,
+        uriString: String,
+        displayName: String,
+        messageId: String? = null,
+    ): Result<String> = runCatching {
         val file = resolveLocalFile(uriString) ?: error("Photo not available yet.")
-        val cleanName = displayName.ifBlank { "OFChat_${System.currentTimeMillis()}.jpg" }
+        val cleanName = sanitizeOriginalFileName(displayName, "OFChat_${System.currentTimeMillis()}.jpg")
+        val prefs = RelayEngineHolder.getChatPrefsStore(context)
+        if (prefs.isMediaSaved(messageId, cleanName, file.length())) {
+            throw AlreadySavedException("Already saved — $cleanName can only be saved once.")
+        }
         val mime = guessMimeType(cleanName).let { if (it.startsWith("image/")) it else "image/jpeg" }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val message = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, cleanName)
                 put(MediaStore.Images.Media.MIME_TYPE, mime)
@@ -138,18 +229,29 @@ object MediaHelper {
             @Suppress("DEPRECATION")
             val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "OF Chat")
             dir.mkdirs()
-            val outFile = File(dir, cleanName.replace(Regex("[^a-zA-Z0-9._-]"), "_"))
+            val outFile = File(dir, cleanName)
             file.copyTo(outFile, overwrite = true)
             "Saved to Pictures/OF Chat/${outFile.name}"
         }
+        prefs.markMediaSaved(messageId, cleanName, file.length())
+        message
     }
 
-    fun saveFileToDownloads(context: Context, uriString: String, displayName: String): Result<String> = runCatching {
+    fun saveFileToDownloads(
+        context: Context,
+        uriString: String,
+        displayName: String,
+        messageId: String? = null,
+    ): Result<String> = runCatching {
         val file = resolveLocalFile(uriString) ?: error("File not available yet.")
-        val cleanName = displayName.ifBlank { "OFChat_${System.currentTimeMillis()}.bin" }
+        val cleanName = sanitizeOriginalFileName(displayName, "OFChat_${System.currentTimeMillis()}.bin")
+        val prefs = RelayEngineHolder.getChatPrefsStore(context)
+        if (prefs.isMediaSaved(messageId, cleanName, file.length())) {
+            throw AlreadySavedException("Already saved — $cleanName can only be saved once.")
+        }
         val mime = guessMimeType(cleanName).let { if (it == "*/*") "application/octet-stream" else it }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val message = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, cleanName)
                 put(MediaStore.Downloads.MIME_TYPE, mime)
@@ -170,10 +272,12 @@ object MediaHelper {
             @Suppress("DEPRECATION")
             val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "OF Chat")
             dir.mkdirs()
-            val outFile = File(dir, cleanName.replace(Regex("[^a-zA-Z0-9._-]"), "_"))
+            val outFile = File(dir, cleanName)
             file.copyTo(outFile, overwrite = true)
             "Saved to Downloads/OF Chat/${outFile.name}"
         }
+        prefs.markMediaSaved(messageId, cleanName, file.length())
+        message
     }
 
     fun isVideoUri(context: Context, uri: Uri): Boolean {
@@ -183,12 +287,21 @@ object MediaHelper {
         return ext in setOf("mp4", "mkv", "mov", "webm", "3gp", "avi")
     }
 
-    fun saveVideoToGallery(context: Context, uriString: String, displayName: String): Result<String> = runCatching {
+    fun saveVideoToGallery(
+        context: Context,
+        uriString: String,
+        displayName: String,
+        messageId: String? = null,
+    ): Result<String> = runCatching {
         val file = resolveLocalFile(uriString) ?: error("Video not available yet.")
-        val cleanName = displayName.ifBlank { "OFChat_${System.currentTimeMillis()}.mp4" }
+        val cleanName = sanitizeOriginalFileName(displayName, "OFChat_${System.currentTimeMillis()}.mp4")
+        val prefs = RelayEngineHolder.getChatPrefsStore(context)
+        if (prefs.isMediaSaved(messageId, cleanName, file.length())) {
+            throw AlreadySavedException("Already saved — $cleanName can only be saved once.")
+        }
         val mime = guessMimeType(cleanName).let { if (it.startsWith("video/")) it else "video/mp4" }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val message = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, cleanName)
                 put(MediaStore.Video.Media.MIME_TYPE, mime)
@@ -209,10 +322,12 @@ object MediaHelper {
             @Suppress("DEPRECATION")
             val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "OF Chat")
             dir.mkdirs()
-            val outFile = File(dir, cleanName.replace(Regex("[^a-zA-Z0-9._-]"), "_"))
+            val outFile = File(dir, cleanName)
             file.copyTo(outFile, overwrite = true)
             "Saved to Movies/OF Chat/${outFile.name}"
         }
+        prefs.markMediaSaved(messageId, cleanName, file.length())
+        message
     }
 
     fun saveMediaToPublic(
@@ -220,10 +335,11 @@ object MediaHelper {
         messageType: String,
         uriString: String,
         displayName: String,
+        messageId: String? = null,
     ): Result<String> = when (messageType) {
-        com.example.data.db.MessageType.IMAGE -> saveImageToGallery(context, uriString, displayName)
-        com.example.data.db.MessageType.VIDEO -> saveVideoToGallery(context, uriString, displayName)
-        else -> saveFileToDownloads(context, uriString, displayName)
+        com.example.data.db.MessageType.IMAGE -> saveImageToGallery(context, uriString, displayName, messageId)
+        com.example.data.db.MessageType.VIDEO -> saveVideoToGallery(context, uriString, displayName, messageId)
+        else -> saveFileToDownloads(context, uriString, displayName, messageId)
     }
 
     fun formatBytes(bytes: Long): String {
@@ -253,114 +369,106 @@ object MediaHelper {
     }
 
     fun formatDuration(seconds: Int): String {
-        val safe = seconds.coerceAtLeast(0)
-        val m = safe / 60
-        val s = safe % 60
-        return String.format(Locale.US, "%d:%02d", m, s)
+        val s = seconds.coerceAtLeast(0)
+        val m = s / 60
+        val r = s % 60
+        return String.format(Locale.US, "%d:%02d", m, r)
     }
 }
 
 class VoiceNoteRecorder(private val context: Context) {
     private var recorder: MediaRecorder? = null
-    private var outputFile: File? = null
-    private var startMillis: Long = 0L
+    private var currentFile: File? = null
+    private var startedAtMillis: Long = 0L
 
     fun start(): Result<Unit> = runCatching {
         stopAndDiscard()
         val dir = File(context.filesDir, "voice_notes").apply { mkdirs() }
         val file = File(dir, "voice_${System.currentTimeMillis()}.m4a")
-        outputFile = file
-
-        val r = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        currentFile = file
+        val rec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             MediaRecorder(context)
         } else {
             @Suppress("DEPRECATION")
             MediaRecorder()
         }
-        r.apply {
+        rec.apply {
             setAudioSource(MediaRecorder.AudioSource.MIC)
             setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            setAudioEncodingBitRate(64_000)
-            setAudioSamplingRate(22_050)
+            setAudioEncodingBitRate(64000)
+            setAudioSamplingRate(22050)
             setOutputFile(file.absolutePath)
             prepare()
             start()
         }
-        recorder = r
-        startMillis = System.currentTimeMillis()
+        recorder = rec
+        startedAtMillis = System.currentTimeMillis()
     }
 
     fun stopAndSave(): CopiedMediaInfo? {
-        val file = outputFile
-        val elapsedSec = ((System.currentTimeMillis() - startMillis) / 1000L).toInt().coerceAtLeast(1)
-        val stoppedOk = runCatching {
+        val file = currentFile ?: return null
+        val durationSec = ((System.currentTimeMillis() - startedAtMillis) / 1000L).toInt().coerceAtLeast(1)
+        runCatching {
             recorder?.stop()
-            true
-        }.getOrDefault(false)
-        runCatching { recorder?.release() }
-        recorder = null
-        outputFile = null
-
-        return if (stoppedOk && file != null && file.exists() && file.length() > 0L) {
-            CopiedMediaInfo(
-                internalUri = Uri.fromFile(file).toString(),
-                displayName = file.name,
-                sizeBytes = elapsedSec.toLong(),
-            )
-        } else {
-            file?.delete()
-            null
         }
+        runCatching {
+            recorder?.release()
+        }
+        recorder = null
+        currentFile = null
+        if (!file.exists() || file.length() == 0L) return null
+        return CopiedMediaInfo(
+            internalUri = Uri.fromFile(file).toString(),
+            displayName = file.name,
+            sizeBytes = durationSec.toLong(),
+        )
     }
 
     fun stopAndDiscard() {
         runCatching { recorder?.stop() }
         runCatching { recorder?.release() }
         recorder = null
-        outputFile?.delete()
-        outputFile = null
+        currentFile?.delete()
+        currentFile = null
     }
 }
 
 class VoiceNotePlayer {
     private var player: MediaPlayer? = null
-    var activeMessageId: String? = null
-        private set
+    private var currentMessageId: String? = null
 
-    fun toggle(messageId: String, uriString: String, onComplete: () -> Unit): Boolean {
-        if (activeMessageId == messageId && player?.isPlaying == true) {
+    fun toggle(messageId: String, uriString: String, onFinished: () -> Unit): Boolean {
+        if (currentMessageId == messageId && player?.isPlaying == true) {
             stop()
             return false
         }
         stop()
-        return runCatching {
-            val path = Uri.parse(uriString).path ?: return false
-            val file = File(path)
-            if (!file.exists()) return false
+        val ok = runCatching {
+            val path = Uri.parse(uriString).path ?: return@runCatching false
             val mp = MediaPlayer().apply {
-                setDataSource(file.absolutePath)
+                setDataSource(path)
                 setOnCompletionListener {
                     stop()
-                    onComplete()
+                    onFinished()
                 }
                 prepare()
                 start()
             }
             player = mp
-            activeMessageId = messageId
+            currentMessageId = messageId
             true
         }.getOrDefault(false)
+        if (!ok) stop()
+        return ok
     }
 
     fun stop() {
         runCatching {
-            player?.stop()
-        }
-        runCatching {
+            if (player?.isPlaying == true) player?.stop()
             player?.release()
         }
         player = null
-        activeMessageId = null
+        currentMessageId = null
     }
 }

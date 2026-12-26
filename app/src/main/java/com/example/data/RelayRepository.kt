@@ -22,6 +22,7 @@ import com.example.p2p.RelayPacket
 import com.example.p2p.TransferProgress
 import com.example.p2p.WifiDirectRelayEngine
 import com.example.util.EmojiUtils
+import com.example.util.MediaHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -185,6 +186,10 @@ class RelayRepository(
         val safety = crypto.computeSafetyNumber(handshake.publicKeyBase64)
         val now = System.currentTimeMillis()
         val displayName = handshake.displayName.ifBlank { "OF Chat Peer" }
+        val savedPeerAvatar = if (handshake.avatarBase64.isNotBlank()) {
+            MediaHelper.savePeerAvatarFromBase64(context, handshake.nodeId, handshake.avatarBase64)
+        } else null
+        val peerBio = handshake.bio.trim().ifBlank { "Direct Wi-Fi P2P • Connected" }
 
         // Gather all existing rows referring to this same physical peer
         val matches = listOfNotNull(byCanonicalId, byPeerId, byAddress).distinctBy { it.chatId }
@@ -194,7 +199,8 @@ class RelayRepository(
                 chatId = canonicalChatId,
                 peerId = handshake.nodeId,
                 peerName = displayName,
-                peerBio = "Direct Wi-Fi P2P • Connected",
+                peerBio = peerBio,
+                peerAvatarUri = savedPeerAvatar,
                 themeId = "obsidian_slate",
                 lastMessagePreview = "Connected — encrypted link ready",
                 lastMessageTime = now,
@@ -214,7 +220,8 @@ class RelayRepository(
             chatId = canonicalChatId,
             peerId = handshake.nodeId,
             peerName = displayName,
-            peerBio = "Direct Wi-Fi P2P • Connected",
+            peerBio = if (handshake.bio.isNotBlank()) handshake.bio.trim() else base.peerBio.ifBlank { peerBio },
+            peerAvatarUri = savedPeerAvatar ?: base.peerAvatarUri,
             peerPublicKeyBase64 = handshake.publicKeyBase64.ifBlank { base.peerPublicKeyBase64 },
             safetyNumber = safety.ifBlank { base.safetyNumber },
             deviceAddress = realAddr.ifBlank { cleanDeviceAddress(base.deviceAddress) },
@@ -227,6 +234,7 @@ class RelayRepository(
             dao.moveMessagesToChat(old.chatId, canonicalChatId)
             val useOldPreview = old.lastMessageTime > merged.lastMessageTime && old.lastMessagePreview.isNotBlank()
             merged = merged.copy(
+                peerAvatarUri = merged.peerAvatarUri ?: old.peerAvatarUri,
                 themeId = if (merged.themeId != "obsidian_slate") merged.themeId else old.themeId,
                 lockEnabled = merged.lockEnabled || old.lockEnabled,
                 pinSaltHex = merged.pinSaltHex.ifBlank { old.pinSaltHex },
@@ -770,17 +778,17 @@ class RelayRepository(
                     else -> "chat_files"
                 }
                 val dir = File(context.filesDir, folder).apply { mkdirs() }
-                val cleanName = packet.mediaName.ifBlank {
-                    when (packet.messageType) {
-                        MessageType.IMAGE -> "photo_${transferId.take(6)}.jpg"
-                        MessageType.VIDEO -> "video_${transferId.take(6)}.mp4"
-                        MessageType.VOICE -> "voice_${transferId.take(6)}.m4a"
-                        else -> "file_${transferId.take(6)}.bin"
-                    }
+                val fallbackName = when (packet.messageType) {
+                    MessageType.IMAGE -> "photo_${transferId.take(6)}.jpg"
+                    MessageType.VIDEO -> "video_${transferId.take(6)}.mp4"
+                    MessageType.VOICE -> "voice_${transferId.take(6)}.m4a"
+                    else -> "file_${transferId.take(6)}.bin"
                 }
-                val safeName = cleanName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                val tempFile = File(dir, "part_${transferId.take(8)}_$safeName")
-                val finalFile = File(dir, "rx_${transferId.take(8)}_$safeName")
+                val cleanName = MediaHelper.sanitizeOriginalFileName(packet.mediaName, fallbackName)
+                // Store inside a unique transfer subfolder so the file itself keeps its EXACT original name
+                val rxDir = File(dir, transferId.take(12)).apply { mkdirs() }
+                val tempFile = File(rxDir, ".part_$cleanName")
+                val finalFile = File(rxDir, cleanName)
                 runCatching { tempFile.delete() }
                 val outStream = runCatching { BufferedOutputStream(FileOutputStream(tempFile), 64 * 1024) }
                     .getOrNull() ?: return@withContext null

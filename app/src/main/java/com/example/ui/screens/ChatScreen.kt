@@ -154,6 +154,7 @@ import com.example.ui.theme.StatusWarning
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
+import com.example.util.AlreadySavedException
 import com.example.util.EmojiUtils
 import com.example.util.MediaHelper
 import com.example.util.VoiceNotePlayer
@@ -400,8 +401,19 @@ fun ChatScreen(
         }
     }
 
+    val allChatPhotos = remember(messages) {
+        messages.filter { it.type == MessageType.IMAGE && !it.mediaUri.isNullOrBlank() }
+    }
+
+    val openPhotoInViewer: (MessageEntity) -> Unit = { target ->
+        val list = if (allChatPhotos.size >= 2) allChatPhotos else listOf(target)
+        val idx = list.indexOfFirst { it.messageId == target.messageId }.coerceAtLeast(0)
+        viewerState = Pair(list, idx)
+    }
+
     val saveAllPhotos: (List<MessageEntity>) -> Unit = { photos ->
         var saved = 0
+        var alreadySaved = 0
         photos.forEach { photo ->
             val uri = photo.mediaUri
             if (!uri.isNullOrBlank()) {
@@ -409,11 +421,22 @@ fun ChatScreen(
                     context = context,
                     uriString = uri,
                     displayName = photo.mediaName ?: "photo_${photo.messageId.take(6)}.jpg",
+                    messageId = photo.messageId,
                 )
-                if (res.isSuccess) saved++
+                if (res.isSuccess) {
+                    saved++
+                } else if (res.exceptionOrNull() is AlreadySavedException) {
+                    alreadySaved++
+                }
             }
         }
-        onNotify(if (saved > 0) "Saved $saved photo(s) to Pictures/OF Chat." else "No photos ready to save yet.")
+        val toastText = when {
+            saved > 0 && alreadySaved > 0 -> "Saved $saved new photo(s) ($alreadySaved already saved)."
+            saved > 0 -> "Saved $saved photo(s) to Pictures/OF Chat."
+            alreadySaved > 0 -> "Already saved — these photos can only be saved once."
+            else -> "No photos ready to save yet."
+        }
+        onNotify(toastText)
     }
 
     LaunchedEffect(isApproved) {
@@ -908,7 +931,10 @@ fun ChatScreen(
                                     transferProgress = transferProgress,
                                     palette = palette,
                                     localNodeId = localNodeId,
-                                    onOpenPhotoAt = { idx -> viewerState = Pair(item.photos, idx) },
+                                    onOpenPhotoAt = { idx ->
+                                        val clicked = item.photos.getOrNull(idx)
+                                        if (clicked != null) openPhotoInViewer(clicked)
+                                    },
                                     onOpenGallery = { albumGalleryPhotos = item.photos },
                                     onLongPressPhoto = { photo -> actionTargetMessage = photo },
                                     onTapReplyQuote = scrollToMessage,
@@ -941,7 +967,7 @@ fun ChatScreen(
                                     },
                                     onTapReplyQuote = scrollToMessage,
                                     onToggleReaction = { emoji -> onToggleReaction(msg.messageId, emoji) },
-                                    onOpenPhoto = { viewerState = Pair(listOf(msg), 0) },
+                                    onOpenPhoto = { openPhotoInViewer(msg) },
                                     onDownloadPhoto = {
                                         val uri = msg.mediaUri ?: return@MessageBubbleRow
                                         val res = MediaHelper.saveMediaToPublic(
@@ -949,8 +975,14 @@ fun ChatScreen(
                                             messageType = msg.type,
                                             uriString = uri,
                                             displayName = msg.mediaName ?: "photo_${msg.messageId.take(6)}.jpg",
+                                            messageId = msg.messageId,
                                         )
-                                        onNotify(res.getOrElse { "Could not save media: ${it.message ?: "error"}" })
+                                        onNotify(
+                                            res.getOrElse { err ->
+                                                if (err is AlreadySavedException) err.message.orEmpty()
+                                                else "Could not save media: ${err.message ?: "error"}"
+                                            },
+                                        )
                                     },
                                     onOpenFile = {
                                         val uri = msg.mediaUri ?: return@MessageBubbleRow
@@ -966,8 +998,14 @@ fun ChatScreen(
                                             messageType = msg.type,
                                             uriString = uri,
                                             displayName = msg.mediaName ?: "file_${msg.messageId.take(6)}",
+                                            messageId = msg.messageId,
                                         )
-                                        onNotify(res.getOrElse { "Could not save file: ${it.message ?: "error"}" })
+                                        onNotify(
+                                            res.getOrElse { err ->
+                                                if (err is AlreadySavedException) err.message.orEmpty()
+                                                else "Could not save file: ${err.message ?: "error"}"
+                                            },
+                                        )
                                     },
                                     onTogglePlayVoice = {
                                         val uri = msg.mediaUri ?: return@MessageBubbleRow
@@ -1594,7 +1632,8 @@ fun ChatScreen(
             accentColor = palette.accent,
             onDismiss = { albumGalleryPhotos = null },
             onOpenPhotoAt = { idx ->
-                viewerState = Pair(photos, idx)
+                val clicked = photos.getOrNull(idx)
+                if (clicked != null) openPhotoInViewer(clicked) else viewerState = Pair(photos, idx)
             },
             onSaveAll = { saveAllPhotos(photos) },
         )
@@ -1614,8 +1653,14 @@ fun ChatScreen(
                         context = context,
                         uriString = uri,
                         displayName = photoMsg.mediaName ?: "photo_${photoMsg.messageId.take(6)}.jpg",
+                        messageId = photoMsg.messageId,
                     )
-                    onNotify(res.getOrElse { "Could not save photo: ${it.message ?: "error"}" })
+                    onNotify(
+                        res.getOrElse { err ->
+                            if (err is AlreadySavedException) err.message.orEmpty()
+                            else "Could not save photo: ${err.message ?: "error"}"
+                        },
+                    )
                 },
                 onDownloadAll = { saveAllPhotos(photos) },
                 onOpenExternal = { photoMsg ->

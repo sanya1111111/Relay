@@ -106,6 +106,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     val blockedPeerKeys: StateFlow<Set<String>> = chatPrefs.blockedFlow
     val chatWallpapers: StateFlow<Map<String, String>> = chatPrefs.wallpapersFlow
     val quickLikeEmojis: StateFlow<Map<String, String>> = chatPrefs.quickEmojisFlow
+    val isLightMode: StateFlow<Boolean> = chatPrefs.isLightModeFlow
 
     private val _environmentGate = MutableStateFlow(EnvironmentMonitor.check(application))
     val environmentGate: StateFlow<EnvironmentGateState> = _environmentGate.asStateFlow()
@@ -152,10 +153,15 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
             repository.deduplicateChats()
             val nodeId = profileStore.ensureNodeId()
             val p = profileStore.profileFlow.first()
+            val avatarB64 = withContext(Dispatchers.IO) {
+                MediaHelper.encodeAvatarThumbnailBase64(p.avatarUri)
+            }
             p2pEngine.start(
                 nodeId = nodeId,
                 displayName = p.displayName.ifBlank { "OF Chat User" },
                 publicKeyBase64 = crypto.getLocalPublicKeyBase64(),
+                bio = p.bio,
+                avatarBase64 = avatarB64,
             )
             RelayMeshService.start(getApplication())
             refreshEnvironment()
@@ -396,11 +402,26 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     fun isChatBlocked(chat: ChatThreadEntity): Boolean =
         chatPrefs.isBlocked(chat.peerId, chat.deviceAddress)
 
+    fun toggleLightMode() {
+        chatPrefs.toggleLightMode()
+    }
+
     fun toggleBlockChat(chat: ChatThreadEntity) {
         val nowBlocked = chatPrefs.toggleBlock(chat.peerId, chat.deviceAddress)
-        _toastMessage.tryEmit(
-            if (nowBlocked) "Blocked ${chat.peerName}." else "Unblocked ${chat.peerName}.",
-        )
+        if (nowBlocked) {
+            RelayEngineHolder.markPeerBlockedNow(chat.peerId, chat.deviceAddress)
+            // End any active call with the blocked peer immediately
+            if (_activeCall.value?.peerId == chat.peerId) {
+                endCall()
+            }
+            // Sever socket and delete the Wi-Fi Direct group from Android system settings
+            if (isChatPeerConnected(chat) || isChatPeerConnecting(chat) || p2pState.value.groupFormed) {
+                p2pEngine.disconnect()
+            }
+            _toastMessage.tryEmit("Blocked ${chat.peerName}. Connection & Wi-Fi Direct group removed.")
+        } else {
+            _toastMessage.tryEmit("Unblocked ${chat.peerName}.")
+        }
     }
 
     fun setChatWallpaper(chatId: String, uri: Uri) {
@@ -585,7 +606,12 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             val savedAvatar = pickedAvatarUri?.let { uri ->
-                MediaHelper.copyUriToInternal(getApplication(), uri, "avatars", "jpg")?.internalUri
+                withContext(Dispatchers.IO) {
+                    MediaHelper.copyUriToInternal(getApplication(), uri, "avatars", "jpg")?.internalUri
+                }
+            }
+            val avatarB64 = withContext(Dispatchers.IO) {
+                MediaHelper.encodeAvatarThumbnailBase64(savedAvatar)
             }
             profileStore.saveProfile(cleanName, bio.trim(), savedAvatar)
             val nodeId = profileStore.ensureNodeId()
@@ -593,6 +619,8 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 nodeId = nodeId,
                 displayName = cleanName,
                 publicKeyBase64 = crypto.getLocalPublicKeyBase64(),
+                bio = bio.trim(),
+                avatarBase64 = avatarB64,
             )
             RelayMeshService.start(getApplication())
             refreshEnvironment()
@@ -607,14 +635,23 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             val finalAvatar = when {
-                pickedAvatarUri != null ->
+                pickedAvatarUri != null -> withContext(Dispatchers.IO) {
                     MediaHelper.copyUriToInternal(getApplication(), pickedAvatarUri, "avatars", "jpg")?.internalUri
+                }
                 keepExistingAvatar -> profile.value?.avatarUri
                 else -> null
             }
+            val avatarB64 = withContext(Dispatchers.IO) {
+                MediaHelper.encodeAvatarThumbnailBase64(finalAvatar)
+            }
             profileStore.saveProfile(cleanName, bio.trim(), finalAvatar)
-            p2pEngine.updateIdentity(cleanName, crypto.getLocalPublicKeyBase64())
-            _toastMessage.tryEmit("Profile saved locally.")
+            p2pEngine.updateIdentity(
+                displayName = cleanName,
+                publicKeyBase64 = crypto.getLocalPublicKeyBase64(),
+                bio = bio.trim(),
+                avatarBase64 = avatarB64,
+            )
+            _toastMessage.tryEmit("Profile updated.")
         }
     }
 
@@ -655,27 +692,18 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         refreshEnvironment()
         RelayMeshService.start(getApplication())
         val tempPeerId = "p2p_${peer.deviceAddress.replace(":", "")}"
-        val existingStatus = requestStore.getStatus(tempPeerId, peer.deviceAddress)
-        if (existingStatus == RequestStatus.ACCEPTED) {
-            viewModelScope.launch {
-                if (!peer.isConnected) {
-                    p2pEngine.connectToPeer(peer.deviceAddress, peer.deviceName)
-                }
-                val chatId = repository.openOrCreatePeerChat(
-                    peerId = tempPeerId,
-                    peerName = peer.deviceName,
-                    deviceAddress = peer.deviceAddress,
-                )
-                openChat(chatId)
+        viewModelScope.launch {
+            if (!peer.isConnected) {
+                p2pEngine.connectToPeer(peer.deviceAddress, peer.deviceName)
             }
-            return
+            val chatId = repository.openOrCreatePeerChat(
+                peerId = tempPeerId,
+                peerName = peer.deviceName,
+                deviceAddress = peer.deviceAddress,
+            )
+            openChat(chatId)
+            _toastMessage.tryEmit("Allow the system Wi-Fi Direct popup to connect.")
         }
-        sendConnectionRequestForPeer(
-            peerId = tempPeerId,
-            peerName = peer.deviceName,
-            deviceAddress = peer.deviceAddress,
-        )
-        _currentTab.value = MainTab.REQUESTS
     }
 
     fun openPeerChat(peer: DiscoveredPeer) {

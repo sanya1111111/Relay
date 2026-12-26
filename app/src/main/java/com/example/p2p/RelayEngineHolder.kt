@@ -62,6 +62,23 @@ object RelayEngineHolder {
     @Volatile
     var activeIncomingCallId: String? = null
 
+    private val blockCooldownUntilMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    fun markPeerBlockedNow(peerId: String?, deviceAddress: String?) {
+        val until = System.currentTimeMillis() + 6_000L
+        if (!peerId.isNullOrBlank()) blockCooldownUntilMs[peerId.trim()] = until
+        if (!deviceAddress.isNullOrBlank() && deviceAddress != "02:00:00:00:00:00") {
+            blockCooldownUntilMs[deviceAddress.trim().lowercase()] = until
+        }
+    }
+
+    fun isPeerInBlockCooldown(peerId: String?, deviceAddress: String?): Boolean {
+        val now = System.currentTimeMillis()
+        val pidUntil = peerId?.trim()?.let { blockCooldownUntilMs[it] } ?: 0L
+        val addrUntil = deviceAddress?.trim()?.lowercase()?.let { blockCooldownUntilMs[it] } ?: 0L
+        return pidUntil > now || addrUntil > now
+    }
+
     @Volatile
     var openChatIdFromNotification: MutableStateFlow<String?> = MutableStateFlow(null)
 

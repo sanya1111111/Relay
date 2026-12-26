@@ -35,6 +35,8 @@ data class RelayPacket(
     val senderName: String,
     val senderPublicKeyBase64: String,
     val senderDeviceAddress: String = "",
+    val senderBio: String = "",
+    val senderAvatarBase64: String = "",
     val recipientId: String,
     val messageType: String = "TEXT",
     val ciphertextBase64: String = "",
@@ -71,6 +73,8 @@ data class RelayPacket(
             put("senderName", senderName)
             put("senderPublicKeyBase64", senderPublicKeyBase64)
             put("senderDeviceAddress", senderDeviceAddress)
+            put("senderBio", senderBio)
+            put("senderAvatarBase64", senderAvatarBase64)
             put("recipientId", recipientId)
             put("messageType", messageType)
             put("ciphertextBase64", ciphertextBase64)
@@ -116,6 +120,8 @@ data class RelayPacket(
                 senderName = obj.optString("senderName", "Peer"),
                 senderPublicKeyBase64 = obj.optString("senderPublicKeyBase64"),
                 senderDeviceAddress = obj.optString("senderDeviceAddress"),
+                senderBio = obj.optString("senderBio"),
+                senderAvatarBase64 = obj.optString("senderAvatarBase64"),
                 recipientId = obj.getString("recipientId"),
                 messageType = obj.optString("messageType", "TEXT"),
                 ciphertextBase64 = obj.optString("ciphertextBase64"),

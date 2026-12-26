@@ -9,7 +9,8 @@ import org.json.JSONObject
 
 /**
  * SharedPreferences store for blocked peers, custom per-chat wallpaper photos,
- * and customizable quick-like button emojis. Zero Room schema migration required.
+ * customizable quick-like button emojis, dark/light theme preference, and
+ * saved-once media tracking. Zero Room schema migration required.
  */
 class ChatPrefsStore(context: Context) {
 
@@ -19,6 +20,7 @@ class ChatPrefsStore(context: Context) {
     private val blockedKeys = linkedSetOf<String>()
     private val wallpaperMap = linkedMapOf<String, String>()
     private val quickEmojiMap = linkedMapOf<String, String>()
+    private val savedMediaKeys = linkedSetOf<String>()
 
     private val _blockedFlow = MutableStateFlow<Set<String>>(emptySet())
     val blockedFlow: StateFlow<Set<String>> = _blockedFlow.asStateFlow()
@@ -28,6 +30,12 @@ class ChatPrefsStore(context: Context) {
 
     private val _quickEmojisFlow = MutableStateFlow<Map<String, String>>(emptyMap())
     val quickEmojisFlow: StateFlow<Map<String, String>> = _quickEmojisFlow.asStateFlow()
+
+    private val _isLightModeFlow = MutableStateFlow(false)
+    val isLightModeFlow: StateFlow<Boolean> = _isLightModeFlow.asStateFlow()
+
+    private val _savedMediaFlow = MutableStateFlow<Set<String>>(emptySet())
+    val savedMediaFlow: StateFlow<Set<String>> = _savedMediaFlow.asStateFlow()
 
     init {
         load()
@@ -55,8 +63,32 @@ class ChatPrefsStore(context: Context) {
             if (pid.isNotBlank()) blockedKeys.add(pid)
             if (addr.isNotBlank()) blockedKeys.add(addr)
         }
-        persistBlockedLocked()
+        persistSetLocked(KEY_BLOCKED, blockedKeys, _blockedFlow)
         !currentlyBlocked
+    }
+
+    /** Clears block state when the user accepts a new system Wi-Fi Direct invite from this peer. */
+    fun unblock(peerId: String?, deviceAddress: String?): Boolean = synchronized(lock) {
+        val pid = peerId?.trim().orEmpty()
+        val addr = cleanAddr(deviceAddress)
+        var removed = false
+        if (pid.isNotBlank() && blockedKeys.remove(pid)) removed = true
+        if (addr.isNotBlank() && blockedKeys.remove(addr)) removed = true
+        if (removed) {
+            persistSetLocked(KEY_BLOCKED, blockedKeys, _blockedFlow)
+        }
+        removed
+    }
+
+    fun setLightMode(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_LIGHT_MODE, enabled).apply()
+        _isLightModeFlow.value = enabled
+    }
+
+    fun toggleLightMode(): Boolean {
+        val next = !_isLightModeFlow.value
+        setLightMode(next)
+        return next
     }
 
     fun setWallpaper(chatId: String, internalUri: String?) = synchronized(lock) {
@@ -82,11 +114,42 @@ class ChatPrefsStore(context: Context) {
         quickEmojiMap[chatId] ?: DEFAULT_LIKE_EMOJI
     }
 
-    private fun persistBlockedLocked() {
+    private fun buildMediaKey(messageId: String?, displayName: String, sizeBytes: Long): String {
+        val mid = messageId?.trim().orEmpty()
+        if (mid.isNotBlank()) return "id:$mid"
+        return "meta:${displayName.trim().lowercase()}|$sizeBytes"
+    }
+
+    private fun buildMetaKey(displayName: String, sizeBytes: Long): String =
+        "meta:${displayName.trim().lowercase()}|$sizeBytes"
+
+    fun isMediaSaved(messageId: String?, displayName: String, sizeBytes: Long): Boolean = synchronized(lock) {
+        val idKey = buildMediaKey(messageId, displayName, sizeBytes)
+        if (idKey in savedMediaKeys) return@synchronized true
+        if (displayName.isNotBlank() && sizeBytes > 0L && buildMetaKey(displayName, sizeBytes) in savedMediaKeys) {
+            return@synchronized true
+        }
+        false
+    }
+
+    fun markMediaSaved(messageId: String?, displayName: String, sizeBytes: Long) = synchronized(lock) {
+        val mid = messageId?.trim().orEmpty()
+        if (mid.isNotBlank()) savedMediaKeys.add("id:$mid")
+        if (displayName.isNotBlank() && sizeBytes > 0L) {
+            savedMediaKeys.add(buildMetaKey(displayName, sizeBytes))
+        }
+        persistSetLocked(KEY_SAVED_MEDIA, savedMediaKeys, _savedMediaFlow)
+    }
+
+    private fun persistSetLocked(
+        key: String,
+        source: Set<String>,
+        flow: MutableStateFlow<Set<String>>,
+    ) {
         val arr = JSONArray()
-        blockedKeys.forEach { arr.put(it) }
-        prefs.edit().putString(KEY_BLOCKED, arr.toString()).apply()
-        _blockedFlow.value = blockedKeys.toSet()
+        source.forEach { arr.put(it) }
+        prefs.edit().putString(key, arr.toString()).apply()
+        flow.value = source.toSet()
     }
 
     private fun persistMapLocked(key: String, source: Map<String, String>) {
@@ -96,22 +159,32 @@ class ChatPrefsStore(context: Context) {
     }
 
     private fun load() {
+        _isLightModeFlow.value = prefs.getBoolean(KEY_LIGHT_MODE, false)
+        loadSet(KEY_BLOCKED, blockedKeys, _blockedFlow)
+        loadSet(KEY_SAVED_MEDIA, savedMediaKeys, _savedMediaFlow)
+        loadMap(KEY_WALLPAPERS, wallpaperMap, _wallpapersFlow)
+        loadMap(KEY_QUICK_EMOJIS, quickEmojiMap, _quickEmojisFlow)
+    }
+
+    private fun loadSet(
+        key: String,
+        target: MutableSet<String>,
+        flow: MutableStateFlow<Set<String>>,
+    ) {
         runCatching {
-            val rawBlocked = prefs.getString(KEY_BLOCKED, null).orEmpty()
-            if (rawBlocked.isNotBlank()) {
-                val arr = JSONArray(rawBlocked)
+            val raw = prefs.getString(key, null).orEmpty()
+            if (raw.isNotBlank()) {
+                val arr = JSONArray(raw)
                 synchronized(lock) {
-                    blockedKeys.clear()
+                    target.clear()
                     for (i in 0 until arr.length()) {
                         val v = arr.optString(i).trim()
-                        if (v.isNotBlank()) blockedKeys.add(v)
+                        if (v.isNotBlank()) target.add(v)
                     }
-                    _blockedFlow.value = blockedKeys.toSet()
+                    flow.value = target.toSet()
                 }
             }
         }
-        loadMap(KEY_WALLPAPERS, wallpaperMap, _wallpapersFlow)
-        loadMap(KEY_QUICK_EMOJIS, quickEmojiMap, _quickEmojisFlow)
     }
 
     private fun loadMap(
@@ -143,5 +216,7 @@ class ChatPrefsStore(context: Context) {
         private const val KEY_BLOCKED = "blocked_keys"
         private const val KEY_WALLPAPERS = "chat_wallpapers"
         private const val KEY_QUICK_EMOJIS = "quick_emojis"
+        private const val KEY_LIGHT_MODE = "is_light_mode"
+        private const val KEY_SAVED_MEDIA = "saved_media_keys"
     }
 }
