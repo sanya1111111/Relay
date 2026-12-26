@@ -5,10 +5,14 @@ import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import android.util.Size
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.core.LinearEasing
@@ -56,11 +60,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -153,29 +159,38 @@ fun CallOverlayScreen(
         }
     }
 
-    val isVideoLive = call.isVideo && call.phase == CallPhase.CONNECTED && permissionsReady && cameraEnabled
+    val latestPhase by rememberUpdatedState(call.phase)
+    val latestUseFront by rememberUpdatedState(useFrontCamera)
+    val latestOnFrame by rememberUpdatedState(onLocalVideoFrame)
 
-    // CameraX preview + low-latency analyzer executor
+    // CameraX preview + HD low-latency analyzer executor
     val previewView = remember {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
         }
     }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    val activeProviderRef = remember { arrayOfNulls<ProcessCameraProvider>(1) }
 
     DisposableEffect(Unit) {
         onDispose {
+            runCatching { activeProviderRef[0]?.unbindAll() }
+            activeProviderRef[0] = null
             runCatching { analysisExecutor.shutdown() }
         }
     }
 
-    LaunchedEffect(isVideoLive, useFrontCamera, permissionsReady) {
-        if (!call.isVideo || !permissionsReady || !cameraEnabled) return@LaunchedEffect
+    LaunchedEffect(call.isVideo, cameraEnabled, useFrontCamera, permissionsReady) {
+        if (!call.isVideo || !permissionsReady || !cameraEnabled) {
+            runCatching { activeProviderRef[0]?.unbindAll() }
+            return@LaunchedEffect
+        }
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         cameraProviderFuture.addListener(
             {
                 runCatching {
                     val provider = cameraProviderFuture.get()
+                    activeProviderRef[0] = provider
                     provider.unbindAll()
 
                     val selector = if (useFrontCamera) {
@@ -184,18 +199,32 @@ fun CallOverlayScreen(
                         CameraSelector.DEFAULT_BACK_CAMERA
                     }
 
-                    val preview = Preview.Builder().build().also {
-                        it.setSurfaceProvider(previewView.surfaceProvider)
-                    }
+                    val hdResolutionSelector = ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                        .setResolutionStrategy(
+                            ResolutionStrategy(
+                                Size(1280, 720),
+                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                            ),
+                        )
+                        .build()
+
+                    val preview = Preview.Builder()
+                        .setResolutionSelector(hdResolutionSelector)
+                        .build()
+                        .also {
+                            it.setSurfaceProvider(previewView.surfaceProvider)
+                        }
 
                     val analysis = ImageAnalysis.Builder()
+                        .setResolutionSelector(hdResolutionSelector)
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
                         .also { analyzer ->
                             analyzer.setAnalyzer(analysisExecutor) { image ->
                                 try {
-                                    if (call.phase == CallPhase.CONNECTED) {
-                                        onLocalVideoFrame(image, useFrontCamera)
+                                    if (latestPhase == CallPhase.CONNECTED) {
+                                        latestOnFrame(image, latestUseFront)
                                     }
                                 } finally {
                                     image.close()
@@ -225,10 +254,12 @@ fun CallOverlayScreen(
         Box(modifier = Modifier.fillMaxSize()) {
             // Remote video background when video call is connected & frames arrive
             if (call.isVideo && call.phase == CallPhase.CONNECTED && remoteVideoFrame != null) {
+                val remoteImage = remember(remoteVideoFrame) { remoteVideoFrame.asImageBitmap() }
                 Image(
-                    bitmap = remoteVideoFrame.asImageBitmap(),
+                    bitmap = remoteImage,
                     contentDescription = "Remote peer video",
                     contentScale = ContentScale.Crop,
+                    filterQuality = FilterQuality.High,
                     modifier = Modifier.fillMaxSize(),
                 )
                 Box(
@@ -286,7 +317,7 @@ fun CallOverlayScreen(
                         CallPhase.OUTGOING_RINGING ->
                             if (call.isVideo) "CALLING • VIDEO" else "CALLING • AUDIO"
                         CallPhase.CONNECTED ->
-                            if (call.isVideo) "LIVE VIDEO • 1 HOP" else "LIVE AUDIO • 1 HOP"
+                            if (call.isVideo) "LIVE VIDEO • HD 720p" else "LIVE AUDIO • 1 HOP"
                     }
                     StatusPill(
                         label = badge,
